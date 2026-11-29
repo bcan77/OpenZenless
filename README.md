@@ -43,7 +43,7 @@
 
 ---
 
-## ⚡ Highlights
+## <img src="https://raw.githubusercontent.com/bcan77/OpenZenless-assets/main/stickers/08.gif" width="28" align="absmiddle" alt="" /> Highlights
 
 <table>
   <tr>
