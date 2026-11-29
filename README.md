@@ -1,10 +1,10 @@
 <div align="center">
   <img src="assets/OpenZenless_Header.png" alt="OpenZenless Logo" width="520" />
 
-  <h3>OpenIV-style asset explorer, native OpenGL 3D studio &amp; pre-rigged Blender pipeline for Zenless Zone Zero.</h3>
+  <h3>Asset viewer, exporter and organiser all-in-one for Zenless Zone Zero.</h3>
 
   <p>
-    Browse <code>.blk</code>, <code>.pck</code>, and <code>.bnk</code> archives locally or pull individual Agents, W-Engines, Maps, and English Subtitles on demand directly from HoYoverse CDN — zero 75 GB full install required.
+    Browse <code>.blk</code>, <code>.pck</code>, and <code>.bnk</code> archives locally or pull individual Agents, W-Engines, Maps, and English Subtitles on demand directly from HoYoverse CDN — zero 75 GB full install required, or from your own game copy!
   </p>
 
   <p>
@@ -43,26 +43,26 @@
 
 ---
 
-## <img src="https://raw.githubusercontent.com/bcan77/OpenZenless-assets/main/stickers/08.gif" width="28" align="absmiddle" alt="" /> Highlights
+## <img src="https://raw.githubusercontent.com/bcan77/OpenZenless-assets/main/stickers/08.gif" width="48" align="absmiddle" alt="" /> Highlights
 
 <table>
   <tr>
     <td width="50%" valign="top">
-      <h4>🌐 Zero-Download On-Demand CDN</h4>
-      Ships with the prebuilt <strong>OZ v5 Index Snapshot</strong> (<code>assets/prebuilt_index.zip</code>) and automatic <code>Res.dat</code> bundle-hash mapping. Export a single Agent, W-Engine, Boss, or Curated Map directly from HoYoverse PC CDN without downloading the 75+ GB client.
+      <h4> Supporting all types of assets from characters, to literal bangboo!</h4>
+      Ships with the prebuilt <strong>OZ v5 Index Snapshot</strong> (<code>assets/prebuilt_index.zip</code>) and automatic <code>Res.dat</code> bundle-hash mapping. Export a single Agent, W-Engine, Boss, or Curated Map directly from the game, ready to export!
     </td>
     <td width="50%" valign="top">
-      <h4>🦴 Pre-Rigged <code>.blend</code> &amp; <code>.glb</code> Auto-Rigger</h4>
-      Exports unified master <code>Armature</code> rigs with <strong>60 fps</strong> baked Unity <code>AnimationClip</code> Actions &amp; NLA tracks, facial shape keys, bone-path-hash disambiguation, tangent normal maps, and Unity Material JSON-driven alpha/mask cleanup.
+      <h4> Built-in <code>asset</code> viewer on the UI</h4>
+      Allows the user to view their exported assets to verify their quality and take a look at them without needing software like Blender.
     </td>
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <h4>🎮 Native OpenGL 4.6 Studio Viewer</h4>
-      Built on <code>QOpenGLWidget</code> with GPU vertex-shader bone skinning, <strong>attached weapons shown by default</strong> (toggleable), <strong>7 in-game ZZZ Toon Shader presets</strong>, atmospheric skybox dome, WASD Fly Cam, Wayland/XWayland GLX fixes, and <code>--safe-gl</code> fallback.
+      <h4>Automatic Sorting and Categorisatiom</h4>
+      Built on the <code>OpenZenless v5 Viewer/Indexer</code>, the UI allows the user to easily export any asset needed without searching for specific blocks, and makes for a seamless import-to-result experience. The exported files are also categorised like mass audio exports auto-sorting to their respective characters!
     </td>
     <td width="50%" valign="top">
-      <h4>💬 FlatBuffer TextMap, Subtitles &amp; Wwise Audio</h4>
+      <h4> FlatBuffer TextMap, Subtitles &amp; Wwise Audio</h4>
       Built-in ZZZ FlatBuffer English TextMap decoder (<strong>439K+</strong> strings) unlocking real English cutscene &amp; dialogue subtitles, <strong>108+ named S/A/B-Rank W-Engines</strong> with signature owners, plus <code>AnimeWwise</code> + parallel <code>vgmstream-cli</code> WAV decoding.
     </td>
   </tr>
@@ -70,7 +70,7 @@
 
 ---
 
-## ✨ Asset Coverage
+## <img src="https://raw.githubusercontent.com/bcan77/OpenZenless-assets/main/stickers/04.gif" width="42" align="absmiddle" alt="" /> Asset Coverage
 
 Powered by the **OZ v5 Indexer** (`AnimeStudio.CLI`, `openzenless/indexer.py`, `openzenless/catalog.py`) and the prebuilt snapshot, OpenZenless supports both **PC (Windows / HoYoverse CDN)** and **Android** (including split APKs) across **9 organized categories**:
 
@@ -131,7 +131,7 @@ flowchart LR
 ## 📸 Screenshots
 
 > [!NOTE]
-> Screenshots below are from an earlier build and will be refreshed to showcase the updated Native 3D Viewer, Toon Shaders, W-Engine catalog, and Source Manager UI.
+> Screenshots below are from an earlier build and will be refreshed to showcase the updated Native 3D Viewer, Toon Shaders, W-Engine catalog, and Source Manager UI. (soon™)
 
 <details open>
   <summary><strong>GUI Previews (Basic Mode • Advanced Mode • Batch Export)</strong></summary>
@@ -148,7 +148,7 @@ flowchart LR
 
 ---
 
-## 🚀 Quick Start
+## <img src="https://raw.githubusercontent.com/bcan77/OpenZenless-assets/main/stickers/10.gif" width="42" align="absmiddle" alt="" /> Quick Start
 
 Download the latest Nightly or Stable release from [**GitHub Releases**](https://github.com/bcan77/OpenZenless/releases).
 
