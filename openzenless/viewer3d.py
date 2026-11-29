@@ -1209,6 +1209,9 @@ def load_glb_scene(path: Path) -> GLScene:
                         alpha_mode = "MASK"
                     elif alpha_mode == "BLEND":
                         alpha_mode = "OPAQUE"
+                elif gm is None and alpha_mode == "BLEND" and tex_data is not None and (is_face or "eye" in hint or "brow" in hint):
+                    if not any(t in hint for t in ("glass", "window", "water", "eff", "fx", "decal", "trans")):
+                        alpha_mode = "OPAQUE"
 
                 toon_smooth = 0.05
                 toon_spec = 0.18
@@ -1225,6 +1228,8 @@ def load_glb_scene(path: Path) -> GLScene:
                         alpha_cutoff = gm["cutoff"]
                     elif gm["blend"]:
                         alpha_mode = "BLEND"
+                    elif not is_sky and not is_decal:
+                        alpha_mode = "OPAQUE"
                     if gm["double_sided"]:
                         double_sided = True
                     toon_smooth = gm["smoothness"]
@@ -4106,6 +4111,7 @@ class NativeViewerWidget(QWidget):
         self.btn_weapons = QPushButton("Weapons")
         self.btn_weapons.setCheckable(True)
         self.btn_weapons.setChecked(True)
+        self.btn_weapons.setToolTip("Show or hide weapon meshes attached to the model")
         self.btn_weapons.toggled.connect(self._toggle_weapons)
         anim_bar.addWidget(self.btn_weapons)
         root.addLayout(anim_bar)
@@ -4321,9 +4327,10 @@ class NativeViewerWidget(QWidget):
                     parent = maps_node
                 else:
                     parent = other_node
-                it = QTreeWidgetItem(parent, [name])
+                disp_label = _cat.wengine_display_name(name) if name.startswith("Weapon_") else name
+                it = QTreeWidgetItem(parent, [disp_label])
                 it.setData(0, Qt.UserRole, str(glb))
-                it.setToolTip(0, str(glb))
+                it.setToolTip(0, f"{name} — {glb}")
 
         for node in (chars_node, bangboo_node, monsters_node, npcs_node, weapons_node, maps_node, other_node):
             node.setExpanded(True)
@@ -4545,9 +4552,12 @@ class NativeViewerWidget(QWidget):
         self.btn_unload.setEnabled(True)
         self.viewport.setFocus()
         has_wpn = any(sm.is_weapon for sm in scene.submeshes)
-        has_body = any(not sm.is_weapon for sm in scene.submeshes)
         self.btn_weapons.setEnabled(has_wpn)
-        self.btn_weapons.setChecked(not (has_wpn and has_body))
+        self.btn_weapons.blockSignals(True)
+        self.btn_weapons.setChecked(has_wpn)
+        self.btn_weapons.blockSignals(False)
+        self.viewport.show_weapons = has_wpn
+        self.viewport.update()
         self._populate_anim_combo(scene.source_path)
         gpu_tag = f" • {self.viewport._gpu_renderer}" if self.viewport._gpu_renderer else ""
         self.status_lbl.setText(

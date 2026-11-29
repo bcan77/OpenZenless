@@ -8,8 +8,11 @@ inherit their base character's animation clips, and filters curated maps cleanly
 from __future__ import annotations
 
 import collections
+import json
 import re
 from pathlib import Path
+
+from . import config as cfg
 
 _CHAR_RE = re.compile(r"^Avatar_(Male|Female)_Size(\d+)_(.+)$")
 _BANGBOO_RE = re.compile(r"^(?:Avatar_)?Bangboo_(.+)$")
@@ -19,6 +22,13 @@ _GLUED_WORD_FIXES: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\bTrailsof\b"), "Trails of"),
     (re.compile(r"\bOfthe\b"), "of the"),
     (re.compile(r"\bAndthe\b"), "and the"),
+    (re.compile(r"\bIsoldethe\b"), "Isolde the"),
+    (re.compile(r"\bHACMecha\b"), "HAC Mecha"),
+    (re.compile(r"\bLAAndroid\b"), "LA Android"),
+    (re.compile(r"\bUAVRaven\b"), "UAV Raven"),
+    (re.compile(r"\bUVARaven\b"), "UVA Raven"),
+    (re.compile(r"\bNPCWorksite\b"), "NPC Worksite"),
+    (re.compile(r"\bSolider\b"), "Soldier"),
 )
 
 # Proxies (non-combat protagonist rigs) vs explicit alt-form character families.
@@ -44,29 +54,286 @@ _ATTACHMENT_TOKENS = frozenset({
 CHAR_CODENAME_ALIASES: dict[str, str] = {
     "Anbi": "Anby",
     "Aokaku": "Soukaku",
-    "Clara": "Koleda",
-    "Lisa": "Grace",
-    "Longinus": "Soldier 11",
-    "Nostradamus": "Nicole",
-    "OokumaMari": "Piper",
-    "Tsubaki": "Nekomata",
-    "Unagi": "Miyabi",
-    "Brujas": "Orphie & Magus",
-    "Norano": "Komano Manato",
-    "Zhenzhen": "Ye Shunguang",
-    "SilverAnby": "Soldier 0 - Anby",
-    "SPBilly": "Billy (SP)",
-    "QingYi": "Qingyi",
-    "YiXuan": "Yixuan",
-    "Jufufu": "Ju Fufu",
-    "XiaoZhao": "Zhao",
+    "AriaIdol": "Aria",
+    "Azural": "Dialyn",
     "BanYue": "Banyue",
-    "PanYinhu": "Pan Yinhu",
-    "NangongYu": "Nangong Yu",
+    "Brujas": "Orphie & Magus",
+    "Clara": "Piper",
     "HugoVlad": "Hugo Vlad",
     "JaneDoe": "Jane Doe",
+    "Jufufu": "Ju Fufu",
+    "Lisa": "Grace",
+    "Longinus": "Soldier 11",
+    "NangongYu": "Nangong Yu",
+    "Norano": "Komano Manato",
+    "Nostradamus": "Nicole",
+    "OokumaMari": "Koleda",
+    "PanYinhu": "Pan Yinhu",
+    "Pheony": "Phoenix",
+    "Pryce": "Roxy Ifrita Pryce",
+    "QingYi": "Qingyi",
+    "SilverAnby": "Soldier 0 - Anby",
+    "SPBilly": "Starlight - Billy",
+    "Summer": "Sunna",
+    "Tsubaki": "Nekomata",
+    "Unagi": "Miyabi",
+    "XiaoZhao": "Zhao",
+    "YiXuan": "Yixuan",
+    "Zhenzhen": "Ye Shunguang",
     "ZhuYuan": "Zhu Yuan",
 }
+
+CHAR_FULL_NAMES: dict[str, str] = {
+    "Alice": "Alice Thymefield",
+    "Anbi": "Anby Demara",
+    "Anton": "Anton Ivanov",
+    "Aokaku": "Soukaku",
+    "Aria": "Aria",
+    "AriaIdol": "Aria",
+    "Astra": "Astra Yao",
+    "Azural": "Dialyn",
+    "BanYue": "Banyue",
+    "Ben": "Ben Bigger",
+    "Billy": "Billy Kid",
+    "Brujas": "Orphie Magnusson & Magus",
+    "Burnice": "Burnice White",
+    "Caesar": "Caesar King",
+    "Cissia": "Cissia",
+    "Clara": "Piper Wheel",
+    "Claret": "Claret Flint",
+    "Corin": "Corin Wickes",
+    "Ellen": "Ellen Joe",
+    "Evelyn": "Evelyn Chevalier",
+    "Harumasa": "Asaba Harumasa",
+    "HugoVlad": "Hugo Vlad",
+    "JaneDoe": "Jane Doe",
+    "Jufufu": "Ju Fufu",
+    "Lighter": "Lighter",
+    "Lisa": "Grace Howard",
+    "Longinus": "Soldier 11",
+    "Lucia": "Lucia Elowen",
+    "Lucy": "Luciana de Montefio",
+    "Lycaon": "Von Lycaon",
+    "NangongYu": "Nangong Yu",
+    "Norano": "Komano Manato",
+    "Norma": "Norma Hollowell",
+    "Nostradamus": "Nicole Demara",
+    "OokumaMari": "Koleda Belobog",
+    "PanYinhu": "Pan Yinhu",
+    "Pheony": "Phoenix Reffaella",
+    "Promeia": "Promeia",
+    "Pryce": "Roxy Ifrita Pryce",
+    "Pulchra": "Pulchra Fellini",
+    "Pyrois": "Pyrois",
+    "QingYi": "Qingyi",
+    "Remielle": "Remielle Dan",
+    "RemielleOrigin": "Remielle Dan",
+    "Rina": "Alexandrina Sebastiane",
+    "Seed": "Seed",
+    "Seth": "Seth Lowell",
+    "Severian": "Severian Lowell",
+    "Sigrid": "Sigrid de L'Azur",
+    "SilverAnby": "Soldier 0 - Anby",
+    "SPBilly": "Starlight - Billy Kid",
+    "Summer": "Sunna",
+    "Sunbringer": "Sunbringer",
+    "Trigger": "Trigger",
+    "Tsubaki": "Nekomiya Mana",
+    "Unagi": "Hoshimi Miyabi",
+    "Velina": "Velina Airgid",
+    "Vivian": "Vivian Banshee",
+    "XiaoZhao": "Zhao",
+    "Yanagi": "Tsukishiro Yanagi",
+    "YiXuan": "Yixuan",
+    "Yidhari": "Yidhari Murphy",
+    "Yuzuha": "Ukinami Yuzuha",
+    "Zhenzhen": "Ye Shunguang",
+    "ZhuYuan": "Zhu Yuan",
+}
+
+# Verified W-Engine catalog mapped from English TextMap (name, signature owner).
+WENGINE_CATALOG: dict[str, tuple[str, str]] = {
+    "Weapon_A_1011": ("Demara Battery Mark II", "Anby"),
+    "Weapon_A_1031": ("The Vault", "Nicole"),
+    "Weapon_A_1051": ("Test-A-Lucia-1051", "Yidhari"),
+    "Weapon_A_1061": ("Housekeeper", "Corin"),
+    "Weapon_A_1081": ("Starlight Engine Replica", "Billy"),
+    "Weapon_A_1111": ("Drill Rig - Red Axis", "Anton"),
+    "Weapon_A_1121": ("Big Cylinder", "Ben"),
+    "Weapon_A_1131": ("Bashful Demon", "Soukaku"),
+    "Weapon_A_1151": ("Kaboom the Cannon", "Lucy"),
+    "Weapon_A_1271": ("Peacekeeper - Specialized", "Seth"),
+    "Weapon_A_1281": ("Roaring Ride", "Piper"),
+    "Weapon_A_1351": ("Box Cutter", "Pulchra"),
+    "Weapon_A_1421": ("Tremor Trigram Vessel", "Pan Yinhu"),
+    "Weapon_A_1441": ("Grill O'Wisp", "Komano Manato"),
+    "Weapon_A_Common_01": ("Street Superstar", ""),
+    "Weapon_A_Common_02": ("Slice of Time", ""),
+    "Weapon_A_Common_03": ("Rainforest Gourmet", ""),
+    "Weapon_A_Common_04": ("Starlight Engine", ""),
+    "Weapon_A_Common_05": ("Steam Oven", ""),
+    "Weapon_A_Common_06": ("Precious Fossilized Core", ""),
+    "Weapon_A_Common_07": ("Original Transmorpher", ""),
+    "Weapon_A_Common_08": ("Weeping Gemini", ""),
+    "Weapon_A_Common_09": ("Electro-Lip Gloss", ""),
+    "Weapon_A_Common_10": ("Bunny Band", ""),
+    "Weapon_A_Common_11": ("Spring Embrace", ""),
+    "Weapon_A_Common_12": ("Puzzle Sphere", ""),
+    "Weapon_A_Common_13": ("Gilded Blossom", ""),
+    "Weapon_A_Common_14": ("Radiowave Journey", ""),
+    "Weapon_A_Common_15": ("Marcato Desire", ""),
+    "Weapon_A_Common_16": ("Reel Projector", ""),
+    "Weapon_A_Common_17": ("Catty Luck", ""),
+    "Weapon_A_Common_18": ("Boisterous Echoes", ""),
+    "Weapon_A_Common_19": ("Cauldron of Clarity", ""),
+    "Weapon_A_Common_20": ("The Simmering Pot", ""),
+    "Weapon_A_Common_21": ("Bloodmarrow Coffer", ""),
+    "Weapon_A_Common_22": ("Candlelit Scheme", ""),
+    "Weapon_B_Common_01": ("[Lunar] Pleniluna", ""),
+    "Weapon_B_Common_02": ("[Lunar] Decrescent", ""),
+    "Weapon_B_Common_03": ("[Lunar] Noviluna", ""),
+    "Weapon_B_Common_04": ("[Reverb] Mark I", ""),
+    "Weapon_B_Common_05": ("[Reverb] Mark II", ""),
+    "Weapon_B_Common_06": ("[Reverb] Mark III", ""),
+    "Weapon_B_Common_07": ("[Vortex] Revolver", ""),
+    "Weapon_B_Common_08": ("[Vortex] Arrow", ""),
+    "Weapon_B_Common_09": ("[Vortex] Hatchet", ""),
+    "Weapon_B_Common_10": ("[Magnetic Storm] Alpha", ""),
+    "Weapon_B_Common_11": ("[Magnetic Storm] Bravo", ""),
+    "Weapon_B_Common_12": ("[Magnetic Storm] Charlie", ""),
+    "Weapon_B_Common_13": ("[Identity] Base", ""),
+    "Weapon_B_Common_14": ("[Identity] Inflection", ""),
+    "Weapon_B_Common_15": ("[Cinder] Cobalt", ""),
+    "Weapon_B_Common_16": ("[Lunar] Semiluna", ""),
+    "Weapon_S_01": ("Cannon Rotor", ""),
+    "Weapon_S_02": ("Unfettered Game Ball", ""),
+    "Weapon_S_03": ("Six Shooter", ""),
+    "Weapon_S_Common_01": ("Cannon Rotor", ""),
+    "Weapon_S_Common_02": ("Unfettered Game Ball", ""),
+    "Weapon_S_Common_03": ("Six Shooter", ""),
+    "Weapon_S_Common_04": ("Sol Exuvia", ""),
+    "Weapon_S_1021": ("Steel Cushion", "Nekomata"),
+    "Weapon_S_1041": ("The Brimstone", "Soldier 11"),
+    "Weapon_S_1051": ("Kraken's Cradle", "Yidhari"),
+    "Weapon_S_1071": ("Tusks of Fury", "Caesar"),
+    "Weapon_S_1091": ("Hailstorm Shrine", "Miyabi"),
+    "Weapon_S_1101": ("Hellfire Gears", "Koleda"),
+    "Weapon_S_1141": ("The Restrained", "Lycaon"),
+    "Weapon_S_1161": ("Blazing Laurel", "Lighter"),
+    "Weapon_S_1171": ("Flamemaker Shaker", "Burnice"),
+    "Weapon_S_1181": ("Fusion Compiler", "Grace"),
+    "Weapon_S_1191": ("Deep Sea Visitor", "Ellen"),
+    "Weapon_S_1201": ("Zanshin Herb Case", "Harumasa"),
+    "Weapon_S_1211": ("Weeping Cradle", "Rina"),
+    "Weapon_S_1221": ("Timeweaver", "Yanagi"),
+    "Weapon_S_1241": ("Riot Suppressor Mark VI", "Zhu Yuan"),
+    "Weapon_S_1251": ("Ice-Jade Teapot", "Qingyi"),
+    "Weapon_S_1261": ("Sharpened Stinger", "Jane Doe"),
+    "Weapon_S_1291": ("Myriad Eclipse", "Hugo Vlad"),
+    "Weapon_S_1301": ("Bellicose Blaze", "Orphie & Magus"),
+    "Weapon_S_1311": ("Elegant Vanity", "Astra"),
+    "Weapon_S_1321": ("Heartstring Nocturne", "Evelyn"),
+    "Weapon_S_1331": ("Flight of Fancy", "Vivian"),
+    "Weapon_S_1341": ("Half-Sugar Bunny", "Zhao"),
+    "Weapon_S_1361": ("Spectral Gaze", "Trigger"),
+    "Weapon_S_1371": ("Qingming Birdcage", "Yixuan"),
+    "Weapon_S_1381": ("Severed Innocence", "Soldier 0 - Anby"),
+    "Weapon_S_1391": ("Roaring Fur-nace", "Ju Fufu"),
+    "Weapon_S_1401": ("Practiced Perfection", "Alice"),
+    "Weapon_S_1411": ("Metanukimorphosis", "Yuzuha"),
+    "Weapon_S_1431": ("Cloudcleave Radiance", "Ye Shunguang"),
+    "Weapon_S_1451": ("Dreamlit Hearth", "Lucia"),
+    "Weapon_S_1461": ("Cordis Germina", "Seed"),
+    "Weapon_S_1471": ("Wrathful Vajra", "Banyue"),
+    "Weapon_S_1481": ("Yesterday Calls", "Dialyn"),
+    "Weapon_S_1491": ("Thoughtbop", "Sunna"),
+    "Weapon_S_1501": ("Angel in the Shell", "Aria"),
+    "Weapon_S_1511": ("Neon Fantasies", "Nangong Yu"),
+    "Weapon_S_1521": ("Serpentine Seeker", "Cissia"),
+    "Weapon_S_1531": ("Starlight Rider Faceplate", "Starlight - Billy"),
+    "Weapon_S_1541": ("Frostfall Sickle", "Promeia"),
+    "Weapon_S_1551": ("Sol Exuvia", ""),
+    "Weapon_S_1561": ("Joyau Dore", "Velina"),
+    "Weapon_S_1571": ("Chief Sidekick", "Norma"),
+    "Weapon_S_1581": ("Ode of Resurrected Wings", "Remielle"),
+    "Weapon_S_1591": ("Knight's Extolment", "Sigrid"),
+    "Weapon_S_1611": ("Crimson Thirst", "Claret"),
+    "Weapon_S_1621": ("Crimson Moon Casket", "Roxy Ifrita Pryce"),
+    "Weapon_S_1631": ("Incarcerating Grip", "Severian"),
+    "Weapon_S_1641": ("Plume of Rebirth", "Phoenix"),
+}
+
+_RUNTIME_TEXTMAP_CACHE: tuple[tuple[int, int] | None, dict] = (None, {})
+
+
+def _load_runtime_wengine_names() -> dict[str, tuple[str, str]]:
+    global _RUNTIME_TEXTMAP_CACHE
+    merged = dict(WENGINE_CATALOG)
+    p = cfg.CACHE_DIR / "asset_map" / "oz_textmap_names.json"
+    if not p.is_file():
+        return merged
+    try:
+        st = p.stat()
+        sig = (st.st_mtime_ns, st.st_size)
+        if _RUNTIME_TEXTMAP_CACHE[0] != sig:
+            doc = json.loads(p.read_text(encoding="utf-8", errors="ignore"))
+            _RUNTIME_TEXTMAP_CACHE = (sig, doc if isinstance(doc, dict) else {})
+        raw_w = _RUNTIME_TEXTMAP_CACHE[1].get("wengines")
+        if isinstance(raw_w, dict):
+            for wid, val in raw_w.items():
+                if not isinstance(val, dict):
+                    continue
+                nm = str(val.get("name") or "").strip()
+                ow = str(val.get("owner") or "").strip()
+                if nm and wid not in merged:
+                    merged[wid] = (nm, ow)
+                elif wid in merged and nm and not merged[wid][0]:
+                    merged[wid] = (nm, merged[wid][1] or ow)
+    except Exception:
+        pass
+    return merged
+
+
+def wengine_display_name(wid: str) -> str:
+    """Return user-friendly display name for a W-Engine id (e.g. ``[S] Hailstorm Shrine — Miyabi``)."""
+    cat = _load_runtime_wengine_names()
+    m = re.match(r"^Weapon_([ABS])_", wid)
+    rank = m.group(1) if m else ""
+    hit = cat.get(wid)
+    if hit is not None:
+        wname, owner = hit
+        if wname:
+            tag = f"[{rank}] {wname}" if rank else wname
+            return f"{tag} — {owner}" if owner else tag
+    clean = split_camel(wid.removeprefix("Weapon_").replace("_", " "))
+    return f"[{rank}] {clean}" if rank and not clean.startswith(rank) else clean
+
+
+def get_agent_signature_wengine(char_id: str) -> tuple[str, str] | None:
+    """Return ``(wengine_id, wengine_name)`` for an agent character ID if known."""
+    p = _parse_char(char_id)
+    if not p:
+        return None
+    raw = p[2]
+    alias = CHAR_CODENAME_ALIASES.get(raw, split_camel(raw))
+    full = CHAR_FULL_NAMES.get(raw, "")
+    keys = {raw.lower(), alias.lower(), full.lower()} - {""}
+    cat = _load_runtime_wengine_names()
+    # Prefer S-rank signature over A-rank test/secondary when both match (e.g. Yidhari)
+    matches: list[tuple[int, str, str]] = []
+    for wid, (wname, owner) in cat.items():
+        if not owner or not wname:
+            continue
+        ol = owner.lower()
+        if ol in keys or any(k and ol.startswith(k) for k in keys):
+            prio = 0 if wid.startswith("Weapon_S_") else 1
+            matches.append((prio, wid, wname))
+    if not matches:
+        return None
+    matches.sort()
+    _, wid, wname = matches[0]
+    return wid, wname
+
 
 # Characters that ship at least this many animation clips own a full gameplay animation set.
 FULL_ANIM_THRESHOLD = 90
@@ -109,11 +376,23 @@ _NON_TEXTURE_SECTION_PREFIXES = (
     "Data/",
     "LevelProcess/",
     "ChessboardProcess/",
+    "CutScene_Runtime/",
+    "Cutscene_Runtime/",
+    "NapStreaming/",
+    "Scenes/",
+    "Stage/",
+    "StageLogic/",
+    "CameraAnim/",
+    "SRPAssets/",
+    "Volume/",
+    "WaterMesh/",
+    "Sequence/",
+    "Common/",
 )
 
 
 def is_texture_section(sec_name: str) -> bool:
-    """Return True if a texture_sections_index entry holds actual visual/UI assets."""
+    """Return True if a texture_sections_index entry holds actual visual/UI 2D assets."""
     return not str(sec_name or "").startswith(_NON_TEXTURE_SECTION_PREFIXES)
 
 
@@ -369,6 +648,9 @@ def display_name(cid: str, base_id: str | None = None) -> str:
                 base_clean = re.sub(r"\s*\([^)]*\)$", "", bdisp) if f"({braw})" in bdisp else bdisp
                 if raw.lower().startswith(braw.lower()) and len(raw) > len(braw):
                     rest = split_camel(raw[len(braw):].lstrip("_").replace("_", " "))
+                elif raw.replace("_", "").lower().startswith(braw.replace("_", "").lower()) and len(raw.replace("_", "")) > len(braw.replace("_", "")):
+                    r_nous = raw.replace("_", "")[len(braw.replace("_", "")):]
+                    rest = split_camel(r_nous)
                 else:
                     rest = split_camel(raw.replace("_", " "))
                 if base_raw_alias := (f" ({braw})" if _is_renamed_alias(braw, base_clean) else ""):
@@ -405,13 +687,18 @@ def short_child_label(cid: str, parent_id: str | None = None, kind: str = "") ->
     if parent_id:
         p = _parse_char(cid)
         pb = _parse_char(parent_id)
-        if p and pb and p[2].lower().startswith(pb[2].lower()) and len(p[2]) > len(pb[2]):
-            rest = split_camel(p[2][len(pb[2]):].lstrip("_").replace("_", " "))
-            if kind == "companion":
-                return f"{rest} (Companion)"
-            if kind == "attachment":
-                return f"{rest} (Weapon / Part)"
-            return rest
+        if p and pb:
+            rest = ""
+            if p[2].lower().startswith(pb[2].lower()) and len(p[2]) > len(pb[2]):
+                rest = split_camel(p[2][len(pb[2]):].lstrip("_").replace("_", " "))
+            elif p[2].replace("_", "").lower().startswith(pb[2].replace("_", "").lower()) and len(p[2].replace("_", "")) > len(pb[2].replace("_", "")):
+                rest = split_camel(p[2].replace("_", "")[len(pb[2].replace("_", "")):])
+            if rest:
+                if kind == "companion":
+                    return f"{rest} (Companion)"
+                if kind == "attachment":
+                    return f"{rest} (Weapon / Part)"
+                return rest
     if " — " in full:
         tail = full.split(" — ", 1)[1]
         tail = re.sub(r"\s*\([^)]*\)$", "", tail).strip()
@@ -511,11 +798,14 @@ def classify_characters(index: dict[str, dict]) -> dict[str, dict]:
         cand_disp_base = base or (parent_id if cid != fam_root else None)
         if cand_disp_base and cand_disp_base != cid and kind in ("variant", "companion", "attachment"):
             pb_chk = _parse_char(cand_disp_base)
-            if p and pb_chk and p[2].lower().startswith(pb_chk[2].lower()):
+            if p and pb_chk and p[2].replace("_", "").lower().startswith(pb_chk[2].replace("_", "").lower()):
                 disp_base = cand_disp_base
         disp = display_name(cid, base_id=disp_base)
-        short_parent = fam_root if (base and fam_root != base and kind in ("variant", "companion", "attachment") and not _raw_token_classify(raw_name.split("_")[-1])) else (parent_id or base)
-        if short_parent and _parse_char(short_parent) and p and not p[2].lower().startswith(_parse_char(short_parent)[2].lower()):
+        p_fam_root = _parse_char(fam_root)
+        fam_prefix_ok = bool(p and p_fam_root and p[2].replace("_", "").lower().startswith(p_fam_root[2].replace("_", "").lower()))
+        short_parent = fam_root if (base and fam_root != base and kind in ("variant", "companion", "attachment") and fam_prefix_ok) else (parent_id or base)
+        p_sp = _parse_char(short_parent) if short_parent else None
+        if p_sp and p and not p[2].replace("_", "").lower().startswith(p_sp[2].replace("_", "").lower()):
             # Handles AriaRobotNote under AriaIdol -> "Robot — Note"
             pa_root = CHAR_ALT_FORM_PARENTS.get(_parse_char(base)[2]) if base and _parse_char(base) else None
             if pa_root == "AriaIdol" and p[2].startswith("Aria"):
@@ -633,57 +923,140 @@ def classify_bangboo(index: dict[str, dict]) -> dict[str, dict]:
     return dict(sorted(out.items(), key=lambda kv: kv[1]["display"].lower()))
 
 
+_BOSS_STEMS = frozenset({
+    "bellum", "blackmazingergoldenbomb", "boringmachine", "complexcorrupted",
+    "covenantguardian", "geppetto", "hollowvenger", "hugovlad", "isolde",
+    "isoldethedefiler", "janedoe", "materialhandler", "mentormevorakh",
+    "metalgorilla", "molttarasquemixer", "mors", "namelessone", "nineveh",
+    "norano", "notoriousdeadendbutcher", "notoriousmarionette", "notoriouspompey",
+    "palicus", "piledriver", "pompey", "pulchra", "sacrificebringer", "sobek",
+    "symbioticetherealsinner", "tarasquemixer", "typhondestroyer", "tyrantpompey",
+    "unagiillusion", "vessel", "wanderinghunter", "zeromazingergoldenbomb",
+})
+
+
 def classify_monsters(monsters: dict[str, dict]) -> dict[str, dict]:
     out: dict[str, dict] = {}
+    kind_order = {"boss": 0, "elite": 1, "enemy": 2}
     for mid, e in monsters.items():
         e = e if isinstance(e, dict) else {}
-        is_boss = e.get("subtype") == "boss" or mid.startswith("Monster_Boss_")
         raw = mid.removeprefix("Monster_Boss_").removeprefix("Monster_")
+        raw_head = raw.split("_", 1)[0].lower()
+        raw_stem = re.sub(r"(?:grey|pro|red|purple|slime)+$", "", raw_head)
+        is_boss = (
+            e.get("subtype") == "boss"
+            or "boss" in mid.lower()
+            or mid.startswith("Monster_Notorious")
+            or raw_head in _BOSS_STEMS
+            or raw_stem in _BOSS_STEMS
+        )
+        is_elite = (not is_boss) and (
+            raw.endswith("Pro")
+            or mid.startswith(("Monster_Miasma", "Monster_Evolved", "Monster_Shadow"))
+        )
+        kind = "boss" if is_boss else ("elite" if is_elite else "enemy")
         disp = split_camel(raw.replace("_", " "))
         anim_n = int(e.get("anim_count") or len(e.get("anim_keys") or []))
         mesh_n = len(e.get("mesh_blks") or [])
         out[mid] = {
             "id": mid,
-            "display": f"{disp} (Boss)" if is_boss else disp,
-            "kind": "boss" if is_boss else "enemy",
+            "display": f"{disp} (Boss)" if is_boss else (f"{disp} (Elite)" if is_elite else disp),
+            "kind": kind,
             "mesh_count": mesh_n,
             "anim_count": anim_n,
             "has_model": bool(mesh_n or e.get("blocks") or e.get("prefab_blk")),
             "issues": [],
         }
-    return dict(sorted(out.items(), key=lambda kv: (0 if kv[1]["kind"] == "boss" else 1, kv[1]["display"].lower())))
+    return dict(sorted(out.items(), key=lambda kv: (kind_order.get(kv[1]["kind"], 9), kv[1]["display"].lower())))
+
+
+_NPC_OBJECT_STEMS = frozenset({
+    "a", "airdropbox", "arcadeboard", "bossfishonhook", "centralcomputinghub",
+    "colorbossfishonhook", "data", "destroy", "dice", "domainoccupy", "dummy",
+    "hddcar", "hello", "hellocar", "key", "keycar", "levelkeypoint", "mainmecha",
+    "questshowareatpoint", "share_gameboy", "share_phone", "targetpoint",
+    "teleport", "trash", "typeaid",
+})
+_NPC_COMBAT_TOKENS = (
+    "soldier", "solider", "jaeger", "patroller", "securityoperative", "thug",
+    "centurion", "materialhandler", "mazinger", "goldenbomb", "strangephan", "vesper",
+)
 
 
 def classify_npcs(npcs: dict[str, dict]) -> dict[str, dict]:
     out: dict[str, dict] = {}
+    kind_order = {"named": 0, "bangboo_npc": 1, "combat_npc": 2, "object_npc": 3, "numeric": 4}
     for nid, e in npcs.items():
         e = e if isinstance(e, dict) else {}
         is_num = nid[4:5].isdigit() or e.get("subtype") == "numeric"
         raw = nid.removeprefix("NPC_")
-        disp = raw if is_num else split_camel(raw.replace("_", " "))
+        low = raw.lower()
+        if is_num:
+            kind = "numeric"
+            disp = raw
+        elif "boo" in low or raw in ("Eous", "OfficerMeowji", "RABByte"):
+            kind = "bangboo_npc"
+            disp = split_camel(raw.replace("_", " "))
+        elif low in _NPC_OBJECT_STEMS or low.startswith(("treasurebox", "share_")):
+            kind = "object_npc"
+            disp = split_camel(raw.replace("_", " "))
+        elif any(tok in low for tok in _NPC_COMBAT_TOKENS):
+            kind = "combat_npc"
+            disp = split_camel(raw.replace("_", " "))
+        else:
+            kind = "named"
+            disp = split_camel(raw.replace("_", " "))
         anim_n = int(e.get("anim_count") or len(e.get("anim_keys") or []))
         mesh_n = len(e.get("mesh_blks") or [])
         out[nid] = {
             "id": nid,
             "display": disp,
-            "kind": "numeric" if is_num else "named",
+            "kind": kind,
             "mesh_count": mesh_n,
             "anim_count": anim_n,
             "has_model": bool(mesh_n or e.get("blocks") or e.get("prefab_blk")),
             "issues": [],
         }
-    return dict(sorted(out.items(), key=lambda kv: (1 if kv[1]["kind"] == "numeric" else 0, kv[1]["display"].lower())))
+    return dict(sorted(out.items(), key=lambda kv: (kind_order.get(kv[1]["kind"], 9), kv[1]["display"].lower())))
+
+
+_GROUP_PRIORITY = {
+    "W-Engines — S-Rank": 0,
+    "W-Engines — A-Rank": 1,
+    "W-Engines — B-Rank": 2,
+    "W-Engines": 3,
+    "Belle Accessories": 4,
+    "Wise Accessories": 5,
+    "Items": 6,
+    "Devices & Interactables": 7,
+    "Destructibles": 8,
+    "Props — Main City": 9,
+    "Props — Skyscraper / Hollow": 10,
+    "Props — Common / Shared": 11,
+    "Props — Bangboo Park": 12,
+    "Props — Pickups & Level Items": 13,
+    "Props — Minigames & Events": 14,
+    "Props — Misc & Story": 15,
+}
 
 
 def classify_weapons_props(weapons: dict[str, dict], props: dict[str, dict]) -> dict[str, dict]:
+    runtime_w = _load_runtime_wengine_names()
     out: dict[str, dict] = {}
     for eid, e in {**weapons, **props}.items():
         e = e if isinstance(e, dict) else {}
         sub = e.get("subtype") or ""
+        wname = ""
+        wowner = ""
         if eid.startswith("Weapon_") or sub == "wengine":
             kind = "wengine"
-            grp = "W-Engines"
-            disp = split_camel(eid.removeprefix("Weapon_").replace("_", " "))
+            m_rank = re.match(r"^Weapon_([ABS])_", eid)
+            rank = m_rank.group(1) if m_rank else ""
+            grp = f"W-Engines — {rank}-Rank" if rank else "W-Engines"
+            hit = runtime_w.get(eid)
+            if hit is not None:
+                wname, wowner = hit
+            disp = wengine_display_name(eid)
         elif eid.startswith("Belle_"):
             kind = "accessory"
             grp = "Belle Accessories"
@@ -706,21 +1079,43 @@ def classify_weapons_props(weapons: dict[str, dict], props: dict[str, dict]) -> 
             disp = split_camel(eid.removeprefix("Destruction_").replace("_", " "))
         else:
             kind = "prop"
-            grp = "Game Props"
-            disp = split_camel(eid.replace("_", " "))
+            if eid.startswith("MainCity_Prop_"):
+                grp = "Props — Main City"
+                raw_p = eid.removeprefix("MainCity_Prop_")
+            elif eid.startswith("SkyScraper_Prop_"):
+                grp = "Props — Skyscraper / Hollow"
+                raw_p = eid.removeprefix("SkyScraper_Prop_")
+            elif eid.startswith("Common_Prop_"):
+                grp = "Props — Common / Shared"
+                raw_p = eid.removeprefix("Common_Prop_")
+            elif eid.startswith("BangbooPark_Prop_"):
+                grp = "Props — Bangboo Park"
+                raw_p = eid.removeprefix("BangbooPark_Prop_")
+            elif eid.startswith(("Drop_Item_", "InLevelItem_Prop_")):
+                grp = "Props — Pickups & Level Items"
+                raw_p = eid.removeprefix("Drop_Item_").removeprefix("InLevelItem_Prop_")
+            elif eid.startswith(("Pinball_", "PinballBall_", "Gacha_Prop_", "ScaryNight_")):
+                grp = "Props — Minigames & Events"
+                raw_p = eid
+            else:
+                grp = "Props — Misc & Story"
+                raw_p = eid
+            disp = split_camel(raw_p.replace("_", " "))
         mesh_n = len(e.get("mesh_blks") or [])
         out[eid] = {
             "id": eid,
             "display": disp,
             "kind": kind,
             "group_label": grp,
+            "wengine_name": wname,
+            "wengine_owner": wowner,
             "mesh_count": mesh_n,
             "anim_count": int(e.get("anim_count") or len(e.get("anim_keys") or [])),
             "has_model": bool(mesh_n or e.get("blocks") or e.get("prefab_blk")),
             "category_src": "weapons" if eid in weapons else "props",
             "issues": [],
         }
-    return dict(sorted(out.items(), key=lambda kv: (kv[1]["group_label"].lower(), kv[1]["display"].lower())))
+    return dict(sorted(out.items(), key=lambda kv: (_GROUP_PRIORITY.get(kv[1]["group_label"], 99), kv[1]["group_label"].lower(), kv[1]["display"].lower())))
 
 
 def char_status_text(info: dict) -> str:

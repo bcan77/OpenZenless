@@ -2528,10 +2528,19 @@ def launch_gui(root_path: Path):
                             stat_parts.append(f"{grp['alt_count']} alt")
                         if grp["companion_count"]:
                             stat_parts.append(f"{grp['companion_count']} comp")
+                        if grp["attachment_count"]:
+                            stat_parts.append(f"{grp['attachment_count']} wpn/part")
                         if pinfo["anim_count"]:
                             stat_parts.append(f"{pinfo['anim_count']} anims")
                         if has_glb:
                             stat_parts.append("GLB Ready")
+                        sig_w = catalog.get_agent_signature_wengine(pid)
+                        if sig_w:
+                            child_search_tokens.extend([sig_w[0].lower(), sig_w[1].lower()])
+                        child_search_tokens.append(grp["family_display"].lower())
+                        p_stem = pinfo.get("base") or ""
+                        if p_stem in catalog.CHAR_FULL_NAMES:
+                            child_search_tokens.append(catalog.CHAR_FULL_NAMES[p_stem].lower())
                         p_blks = [b for b in [oz_chars[pid].get("prefab_blk", ""), *(oz_chars[pid].get("mesh_blks") or [])] if b]
                         items.append({
                             "cat": "characters",
@@ -2599,6 +2608,7 @@ def launch_gui(root_path: Path):
                 for label, key in (
                     ("All Monsters & Bosses", "all"),
                     ("Bosses", "boss"),
+                    ("Elites", "elite"),
                     ("Regular Enemies", "enemy"),
                     ("Has Animations", "animated"),
                 ):
@@ -2606,11 +2616,12 @@ def launch_gui(root_path: Path):
                 self.basic_kind_combo.setVisible(True)
                 raw_m = self.entities_index.get("monsters") or {}
                 cmap = catalog.classify_monsters(raw_m)
+                _m_lbl = {"boss": "Boss", "elite": "Elite", "enemy": "Monster"}
                 for mid, info in cmap.items():
                     e = raw_m.get(mid) or {}
                     blks = e.get("blocks") or e.get("mesh_blks") or []
                     has_glb = catalog.find_exported_glb(mid, glb_roots) is not None
-                    st_parts = ["Boss" if info["kind"] == "boss" else "Monster", f"{len(blks)} .blk"]
+                    st_parts = [_m_lbl.get(info["kind"], "Monster"), f"{len(blks)} .blk"]
                     if info["anim_count"]:
                         st_parts.append(f"{info['anim_count']} anims")
                     if has_glb:
@@ -2630,6 +2641,9 @@ def launch_gui(root_path: Path):
                 for label, key in (
                     ("Named NPCs (default)", "named"),
                     ("All NPCs", "all"),
+                    ("Bangboo NPCs", "bangboo_npc"),
+                    ("Combat / Soldier NPCs", "combat_npc"),
+                    ("Interactables & Markers", "object_npc"),
                     ("Numeric / Crowd NPCs", "numeric"),
                     ("Has Animations", "animated"),
                 ):
@@ -2637,11 +2651,18 @@ def launch_gui(root_path: Path):
                 self.basic_kind_combo.setVisible(True)
                 raw_n = self.entities_index.get("npcs") or {}
                 cmap = catalog.classify_npcs(raw_n)
+                _n_lbl = {
+                    "named": "Named NPC",
+                    "bangboo_npc": "Bangboo NPC",
+                    "combat_npc": "Combat NPC",
+                    "object_npc": "Interactable / Marker",
+                    "numeric": "Numeric NPC",
+                }
                 for nid, info in cmap.items():
                     e = raw_n.get(nid) or {}
                     blks = e.get("blocks") or e.get("mesh_blks") or []
                     has_glb = catalog.find_exported_glb(nid, glb_roots) is not None
-                    st_parts = ["Named NPC" if info["kind"] == "named" else "Numeric NPC", f"{len(blks)} .blk"]
+                    st_parts = [_n_lbl.get(info["kind"], "NPC"), f"{len(blks)} .blk"]
                     if info["anim_count"]:
                         st_parts.append(f"{info['anim_count']} anims")
                     if has_glb:
@@ -2679,7 +2700,14 @@ def launch_gui(root_path: Path):
                     e = src_d.get(eid) or {}
                     blks = e.get("blocks") or e.get("mesh_blks") or []
                     has_glb = catalog.find_exported_glb(eid, glb_roots) is not None
-                    st = f"{info['group_label']} • {len(blks)} .blk" + (" • GLB Ready" if has_glb else "")
+                    st_parts = [info["group_label"]]
+                    if info.get("wengine_owner"):
+                        st_parts.append(info["wengine_owner"])
+                    st_parts.append(f"{len(blks)} .blk")
+                    if has_glb:
+                        st_parts.append("GLB Ready")
+                    st = " • ".join(st_parts)
+                    s_extra = f"{info['group_label'].lower()} {info.get('wengine_name', '').lower()} {info.get('wengine_owner', '').lower()}".strip()
                     grouped.setdefault(info["group_label"], []).append({
                         "cat": "weapons",
                         "name": info["display"],
@@ -2689,7 +2717,7 @@ def launch_gui(root_path: Path):
                         "kind_key": info["kind"],
                         "category_src": info["category_src"],
                         "info": info,
-                        "search_extra": info["group_label"].lower(),
+                        "search_extra": s_extra,
                     })
                 for glabel, children in grouped.items():
                     kinds = sorted({c["kind_key"] for c in children})
@@ -2703,7 +2731,7 @@ def launch_gui(root_path: Path):
                         "kind_key": kinds[0] if len(kinds) == 1 else "all",
                         "sub_kinds": set(kinds),
                         "children": children,
-                        "search_extra": " ".join(c["name"].lower() + " " + c["id"].lower() for c in children),
+                        "search_extra": " ".join(f"{c['name'].lower()} {c['id'].lower()} {c.get('search_extra', '')}" for c in children),
                     })
 
             elif cat == "maps":
@@ -2756,36 +2784,71 @@ def launch_gui(root_path: Path):
                 ):
                     self.basic_kind_combo.addItem(label, key)
                 self.basic_kind_combo.setVisible(True)
+                sprite_children: list[dict] = []
                 for skey, sinfo in (self.media_index.get("ui_sprites") or {}).items():
                     blks = sinfo.get("blks") or []
-                    items.append({
+                    sprite_children.append({
                         "cat": "media2d",
                         "subkind": "sprite_pack",
                         "kind_key": "sprite_pack",
-                        "name": f"[UI Pack] {sinfo.get('label', skey)}",
+                        "name": sinfo.get("label", skey),
                         "status": f"{sinfo.get('count', 0):,} sprites • {len(blks)} .blk",
                         "id": skey,
                         "blocks": blks,
                         "samples": sinfo.get("samples") or [],
+                        "search_extra": f"ui sprite pack {skey.lower()}",
                     })
+                if sprite_children:
+                    items.append({
+                        "cat": "media2d",
+                        "is_folder": True,
+                        "subkind": "sprite_pack",
+                        "name": "UI Sprite Packs",
+                        "status": f"{len(sprite_children)} item(s)",
+                        "id": "group:ui_sprites",
+                        "blocks": [],
+                        "kind_key": "sprite_pack",
+                        "sub_kinds": {"sprite_pack"},
+                        "children": sprite_children,
+                        "search_extra": " ".join(f"{c['name'].lower()} {c['id'].lower()}" for c in sprite_children),
+                    })
+
+                spine_children: list[dict] = []
                 for rkey, rinfo in sorted((self.media_index.get("spine") or {}).items(), key=lambda kv: kv[0].lower()):
                     blks = rinfo.get("blks") or []
                     n_sk = len(rinfo.get("skel_names") or [])
                     n_at = len(rinfo.get("atlas_names") or [])
-                    items.append({
+                    spine_children.append({
                         "cat": "media2d",
                         "subkind": "spine",
                         "kind_key": "spine",
-                        "name": f"[Spine 2D] {rinfo.get('name', rkey)}",
+                        "name": rinfo.get("name", rkey),
                         "status": f"{n_sk} skel / {n_at} atlas • {len(blks)} .blk",
                         "id": rkey,
                         "blocks": blks,
                         "samples": [*(rinfo.get("skel_names") or []), *(rinfo.get("atlas_names") or [])],
+                        "search_extra": f"spine 2d {rkey.lower()}",
                     })
+                if spine_children:
+                    items.append({
+                        "cat": "media2d",
+                        "is_folder": True,
+                        "subkind": "spine",
+                        "name": "Spine 2D Rigs",
+                        "status": f"{len(spine_children)} item(s)",
+                        "id": "group:spine",
+                        "blocks": [],
+                        "kind_key": "spine",
+                        "sub_kinds": {"spine"},
+                        "children": spine_children,
+                        "search_extra": " ".join(f"{c['name'].lower()} {c['id'].lower()}" for c in spine_children),
+                    })
+
+                tex_children: list[dict] = []
                 for sec, info in sorted(self.texture_sections.items()):
                     blks = info.get("blocks", [])
                     is_clean = catalog.is_texture_section(sec)
-                    items.append({
+                    tex_children.append({
                         "cat": "media2d",
                         "subkind": "texture_section",
                         "kind_key": "tex_clean" if is_clean else "tex_noise",
@@ -2794,6 +2857,22 @@ def launch_gui(root_path: Path):
                         "id": sec,
                         "blocks": blks,
                         "samples": info.get("samples", []),
+                        "search_extra": f"texture section {sec.lower()}",
+                    })
+                if tex_children:
+                    tex_sub_kinds = {c["kind_key"] for c in tex_children}
+                    items.append({
+                        "cat": "media2d",
+                        "is_folder": True,
+                        "subkind": "texture_section",
+                        "name": "Texture2D Sections",
+                        "status": f"{len(tex_children)} item(s)",
+                        "id": "group:texture_sections",
+                        "blocks": [],
+                        "kind_key": "tex_clean" if "tex_clean" in tex_sub_kinds else "tex_noise",
+                        "sub_kinds": tex_sub_kinds,
+                        "children": tex_children,
+                        "search_extra": " ".join(f"{c['name'].lower()} {c['id'].lower()}" for c in tex_children),
                     })
 
             elif cat == "audio":
@@ -2912,9 +2991,9 @@ def launch_gui(root_path: Path):
                 if kf == "gear":
                     return bool(r.get("sub_kinds", {r.get("kind_key")}) & {"wengine", "accessory"})
                 if kf == "curated2d":
-                    return r.get("kind_key") in ("sprite_pack", "spine", "tex_clean")
+                    return bool(r.get("sub_kinds", {r.get("kind_key")}) & {"sprite_pack", "spine", "tex_clean"})
                 if kf == "tex_all":
-                    return r.get("kind_key") in ("tex_clean", "tex_noise")
+                    return bool(r.get("sub_kinds", {r.get("kind_key")}) & {"tex_clean", "tex_noise"})
                 if "sub_kinds" in r:
                     return kf in r["sub_kinds"]
                 return r.get("kind_key") == kf
@@ -2929,8 +3008,18 @@ def launch_gui(root_path: Path):
                     ch_list = [c for c in ch_list if c.get("issues")]
                 elif kf == "limited_model":
                     ch_list = [c for c in ch_list if (c.get("info") or {}).get("kind") in ("limited", "model")]
+                elif kf == "curated2d":
+                    ch_list = [c for c in ch_list if c.get("kind_key") in ("sprite_pack", "spine", "tex_clean")]
+                elif kf == "tex_all":
+                    ch_list = [c for c in ch_list if c.get("kind_key") in ("tex_clean", "tex_noise")]
+                elif parent_r.get("is_folder") and kf not in (None, "all", "gear", "curated2d", "tex_all"):
+                    ch_list = [c for c in ch_list if c.get("kind_key") == kf]
+                auto_expand = bool(parent_r.get("is_folder")) and (
+                    len(ch_list) <= 45
+                    or kf in ("sprite_pack", "wengine", "accessory", "item", "device", "destruction")
+                )
                 if not q:
-                    return ch_list, bool(parent_r.get("is_folder"))
+                    return ch_list, auto_expand
                 matched = [c for c in ch_list if _row_matches_q(c, include_extra=True)]
                 if matched:
                     return matched, True
@@ -3005,8 +3094,14 @@ def launch_gui(root_path: Path):
                     lines.append(f"Meshes   : {info['mesh_count']} .blk")
                     anim_src = f" (inherited from {info['anim_inherited_from']})" if info.get("anim_inherited_from") else ""
                     lines.append(f"Animations: {info['anim_count']} clips{anim_src}")
+                    if not is_folder:
+                        sig_w = catalog.get_agent_signature_wengine(r["id"])
+                        if sig_w:
+                            lines.append(f"W-Engine : {sig_w[1]} ({sig_w[0]})")
                 elif cat in ("bangboo", "monsters", "npcs", "weapons"):
                     lines.append(f"Type     : {info.get('kind', cat)}")
+                    if cat == "weapons" and not is_folder and info.get("wengine_owner"):
+                        lines.append(f"Owner    : {info['wengine_owner']}")
                     lines.append(f"Meshes   : {info.get('mesh_count', 0)} .blk")
                     lines.append(f"Animations: {info.get('anim_count', 0)} clips")
                 elif cat == "maps":
@@ -3065,10 +3160,13 @@ def launch_gui(root_path: Path):
                     else "Export Spine 2D Rig" if sk == "spine"
                     else "Export Section Texture2Ds"
                 )
-                lines.append(f"Blocks ({len(r['blocks'])}): {', '.join(r['blocks'][:20])}")
-                if r.get("samples"):
-                    lines.append("\nSample Assets:")
-                    lines.extend(f"  - {s}" for s in r["samples"])
+                if is_folder:
+                    lines.append(f"Subgroup contains {len(r.get('children') or [])} item(s). Expand to select and export one.")
+                else:
+                    lines.append(f"Blocks ({len(r['blocks'])}): {', '.join(r['blocks'][:20])}")
+                    if r.get("samples"):
+                        lines.append("\nSample Assets:")
+                        lines.extend(f"  - {s}" for s in r["samples"])
             elif cat == "audio":
                 if r.get("subkind") == "mapped_group":
                     self.btn_basic_export1.setText("Extract Mapped Group")

@@ -56,17 +56,28 @@ _WENGINE_ANI_RE = re.compile(
 )
 
 _UI_SPRITE_BUCKETS: tuple[tuple[str, str, str], ...] = (
-    ("portraits", "Dialogue Portraits & Character Art", r"^(?:Gal[Gg]ame_|Role|Avatar|IconRole)"),
+    ("portraits", "Dialogue Portraits & Character Art", r"^(?:Gal[Gg]ame_|Role|Avatar|IconRole|IDPhoto)"),
+    ("npc_bangboo_icons", "NPC & Bangboo Icons", r"^(?:IconNPC|BangbooMicro|IconBangboo|RidubooPart_)"),
     ("mindscape", "Mindscape Cinema Art", r"^Mindscape"),
     ("wengines", "W-Engine Icons", r"^Weapon_"),
     ("monsters", "Monster & Boss Icons", r"^(?:Monster_|IconMonster_)"),
     ("loading", "Loading Screens", r"^Loading_"),
+    ("comics_story", "Story Comics & Chapters", r"^(?:C0\d_|O0\d_|Chapter\d|Comic)"),
+    ("cards_wallpapers", "Namecards, Wallpapers & Inter-Knot", r"^(?:Callingcard|LiveWallpaper|IconInterKnot|ItemProfile)"),
+    ("emojis_stickers", "Emojis, Stickers & Proxy Cosmetics", r"^(?:IconEmoji|icon_(?:Belle|Wise)_)"),
+    ("disks_relics", "Drive Discs, Relics & Cards", r"^(?:Relic|Disc|Equip|Card)"),
     ("buffs_items", "Buff & Item Icons", r"^(?:IconBuff_|[Ii]tem_)"),
+    ("activities_events", "Events, Fishing & Minigames", r"^(?:Activity|Fish|Event|Arcade)"),
     ("stages_ui", "Stage, Collection & UI Icons", r"^(?:Stage_|Collection_|Journey_|SideBar_|Tutorial_|Zenkov_)"),
     (
+        "ui_chrome",
+        "Common UI Frames, Backgrounds & Controls",
+        r"^(?:Background|Bg|Img|Text|Icon_|UISprite|Btn|Frame|Line|Mask|Shadow|Gradient|Blur|Arrow|Title|Tip|Tab|Panel|Window|Pop|Dialog|Common|De\d|De_)",
+    ),
+    (
         "other_sprites",
-        "Other UI Sprites",
-        r"^(?!(?:Gal[Gg]ame_|Role|Avatar|IconRole|Mindscape|Weapon_|Monster_|IconMonster_|Loading_|IconBuff_|[Ii]tem_|Stage_|Collection_|Journey_|SideBar_|Tutorial_|Zenkov_))",
+        "Misc UI Sprites",
+        r"^(?!(?:Gal[Gg]ame_|Role|Avatar|IconRole|IDPhoto|IconNPC|BangbooMicro|IconBangboo|RidubooPart_|Mindscape|Weapon_|Monster_|IconMonster_|Loading_|C0\d_|O0\d_|Chapter\d|Comic|Callingcard|LiveWallpaper|IconInterKnot|ItemProfile|IconEmoji|icon_(?:Belle|Wise)_|Relic|Disc|Equip|Card|IconBuff_|[Ii]tem_|Activity|Fish|Event|Arcade|Stage_|Collection_|Journey_|SideBar_|Tutorial_|Zenkov_|Background|Bg|Img|Text|Icon_|UISprite|Btn|Frame|Line|Mask|Shadow|Gradient|Blur|Arrow|Title|Tip|Tab|Panel|Window|Pop|Dialog|Common|De\d|De_))",
     ),
 )
 _UI_SPRITE_BUCKET_RES = tuple(
@@ -229,6 +240,8 @@ def _classify_entity_gameobject(aname: str) -> tuple[str, str, str, str] | None:
             return "npcs", sub, stem, ("model" if is_model else "base")
         return None
     if stem.startswith("Weapon_"):
+        if re.search(r"_Transform_(?:Idle|Loop|Start)$", stem, re.IGNORECASE):
+            return None
         if is_model or re.match(r"^Weapon_[A-Z]_[A-Za-z0-9_]+$", stem):
             return "weapons", "wengine", stem, ("model" if is_model else "base")
         return None
@@ -1528,6 +1541,267 @@ def _try_restore_stashed_cab_map(target_files_root: Path, common_base: Path) -> 
 
 
 _SPINE_EXT_RE = re.compile(r"\.(skel|atlas)(?:\.(?:txt|bytes))?$", re.IGNORECASE)
+_SUBTITLE_CLIP_NAME_RE = re.compile(r"^C\d{2,3}_CS\d{2,3}(?:_[A-Za-z0-9]+)?$")
+_GAME_CFG_NAME_RE = re.compile(r"^(?:Group|Floor|Stage|ViewObject|Card|Abyss|AbyssS2|ActivityBattleAbility)_")
+_ENGLISH_TEXTMAP_DEFAULT_BLK = "Blocks/Data/938593852.blk"
+
+
+def parse_zzz_flatbuffer_textmap(buf: bytes, limit: int = 0) -> dict[str, str]:
+    """Decode a ZZZ FlatBuffer localization TextAsset (string key/value vector) into a dict."""
+    if not buf or len(buf) < 24:
+        return {}
+    start = -1
+    # Check AnimeStudio Raw TextAsset header: <uint32 name_len><name_bytes><pad4><uint32 data_len><payload>
+    try:
+        nlen = struct.unpack_from("<I", buf, 0)[0]
+        if 1 <= nlen <= 128 and 8 + nlen < len(buf):
+            pos = 4 + nlen
+            if pos % 4:
+                pos += 4 - (pos % 4)
+            if pos + 8 <= len(buf):
+                dlen = struct.unpack_from("<I", buf, pos)[0]
+                if 16 <= dlen <= len(buf) - (pos + 4):
+                    start = pos + 4
+    except Exception:
+        start = -1
+    if start < 0 or buf[start : start + 4] != b"\x0c\x00\x00\x00":
+        sig = buf.find(b"\x0c\x00\x00\x00\x00\x00\x06\x00\x08\x00\x04\x00\x06\x00")
+        if sig >= 0:
+            start = sig
+        elif buf[:4] == b"\x0c\x00\x00\x00":
+            start = 0
+        else:
+            return {}
+    mv = memoryview(buf)[start:]
+    mv_len = len(mv)
+    if mv_len < 16:
+        return {}
+    try:
+        root = struct.unpack_from("<I", mv, 0)[0]
+        if root + 4 > mv_len:
+            return {}
+        vt_off = root - struct.unpack_from("<i", mv, root)[0]
+        if vt_off < 0 or vt_off + 6 > mv_len:
+            return {}
+        vt_sz, _tbl_sz = struct.unpack_from("<HH", mv, vt_off)
+        if vt_sz < 6:
+            return {}
+        f0 = struct.unpack_from("<H", mv, vt_off + 4)[0]
+        if root + f0 + 4 > mv_len:
+            return {}
+        vec_pos = root + f0 + struct.unpack_from("<I", mv, root + f0)[0]
+        if vec_pos + 4 > mv_len:
+            return {}
+        vec_len = struct.unpack_from("<I", mv, vec_pos)[0]
+        if vec_len > 2_000_000 or vec_pos + 4 + vec_len * 4 > mv_len:
+            return {}
+    except Exception:
+        return {}
+
+    def _rstr(pos: int) -> str:
+        rel = struct.unpack_from("<I", mv, pos)[0]
+        s_off = pos + rel
+        if s_off + 4 > mv_len:
+            return ""
+        slen = struct.unpack_from("<I", mv, s_off)[0]
+        if slen > 1_000_000 or s_off + 4 + slen > mv_len:
+            return ""
+        return bytes(mv[s_off + 4 : s_off + 4 + slen]).decode("utf-8", errors="replace")
+
+    out: dict[str, str] = {}
+    n = min(vec_len, limit) if limit > 0 else vec_len
+    for i in range(n):
+        epos = vec_pos + 4 + i * 4
+        tpos = epos + struct.unpack_from("<I", mv, epos)[0]
+        if tpos < 0 or tpos + 4 > mv_len:
+            continue
+        evt = tpos - struct.unpack_from("<i", mv, tpos)[0]
+        if evt < 0 or evt + 4 > mv_len:
+            continue
+        ev_sz = struct.unpack_from("<H", mv, evt)[0]
+        if ev_sz < 8 or evt + 8 > mv_len:
+            continue
+        fo0, fo1 = struct.unpack_from("<HH", mv, evt + 4)
+        if fo0 and fo1 and tpos + fo0 + 4 <= mv_len and tpos + fo1 + 4 <= mv_len:
+            out[_rstr(tpos + fo0)] = _rstr(tpos + fo1)
+    return out
+
+
+def load_textmap_catalog_names() -> dict:
+    p = cfg.CACHE_DIR / "asset_map" / "oz_textmap_names.json"
+    if not p.is_file():
+        ensure_prebuilt_index_loaded()
+    res = _load_json_cached(
+        p,
+        f"textmap_names:{p}",
+        postprocess=lambda d: d if isinstance(d, dict) else {},
+        default={},
+    )
+    return res if isinstance(res, dict) else {}
+
+
+def _is_english_textmap_sample(kv: dict[str, str]) -> bool:
+    if not kv:
+        return False
+    vals = list(kv.values())[:5]
+    if any(v in ("Player Details", "Check Info", "Edit Note", "Add Friend", "Block Chat") for v in vals):
+        return True
+    ascii_letters = sum(sum(1 for ch in v if "a" <= ch.lower() <= "z") for v in vals)
+    non_ascii = sum(sum(1 for ch in v if ord(ch) > 127) for v in vals)
+    return ascii_letters >= 15 and non_ascii == 0
+
+
+def find_english_textmap_blk(game_root: Path | None = None) -> Path | None:
+    """Locate the English TextMap `.blk` under `Blocks/Data/` (auto-detecting if renamed in future builds)."""
+    groot = game_root or cfg.GAME_ROOT
+    cands: list[str] = [_ENGLISH_TEXTMAP_DEFAULT_BLK]
+    cached_blk = str(load_textmap_catalog_names().get("textmap_en_blk") or "").strip()
+    if cached_blk and cached_blk not in cands:
+        cands.insert(0, cached_blk)
+    for cref in cands:
+        rp = cfg.resolve_blk_path(groot, cref)
+        if rp is not None and rp.is_file():
+            return rp
+    files_root = cfg.resolve_files_root(groot)
+    data_dir = files_root / "Blocks" / "Data"
+    if not data_dir.is_dir() or not cfg.can_run_cli():
+        return None
+    big_blks = sorted(
+        (p for p in data_dir.glob("*.blk") if p.stat().st_size >= 8_000_000),
+        key=lambda p: p.name,
+    )
+    tmp = Path(tempfile.mkdtemp(prefix="oz_tm_find_"))
+    try:
+        for blk in big_blks:
+            od = tmp / blk.stem
+            cmd = cfg.build_cli_cmd([
+                cfg.to_cli_path(blk), cfg.to_cli_path(od),
+                "--game", "ZZZ", "--types", "TextAsset", "--export_type", "Raw",
+            ])
+            subprocess.run(
+                cmd, cwd=str(cfg.CLI_DIR), env=cfg.build_cli_env(),
+                capture_output=True, **cfg.subprocess_no_window_kwargs(),
+            )
+            for dat in sorted(od.rglob("*"), key=lambda p: p.stat().st_size if p.is_file() else 0, reverse=True):
+                if not dat.is_file() or dat.stat().st_size < 5_000_000:
+                    continue
+                head_kv = parse_zzz_flatbuffer_textmap(dat.read_bytes(), limit=5)
+                if _is_english_textmap_sample(head_kv):
+                    return blk
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    return None
+
+
+def extract_english_textmap(game_root: Path | None = None, log_cb=None) -> tuple[dict[str, str], Path | None]:
+    """Extract and decode ZZZ's full English TextMap (`Blocks/Data/*.blk`) -> ``(kv_dict, blk_path)``."""
+    groot = game_root or cfg.GAME_ROOT
+    blk = find_english_textmap_blk(groot)
+    if blk is None and cfg.is_auto_cdn_pull_enabled():
+        try:
+            from . import cdn_downloader
+
+            cached_blk = str(load_textmap_catalog_names().get("textmap_en_blk") or _ENGLISH_TEXTMAP_DEFAULT_BLK)
+            pulled = cdn_downloader.resolve_and_download_targeted_blks(
+                groot,
+                blk_names=[cached_blk, _ENGLISH_TEXTMAP_DEFAULT_BLK],
+                include_deps=False,
+                log_cb=log_cb,
+            )
+            for pp in pulled:
+                if pp.is_file():
+                    blk = pp
+                    break
+        except Exception as exc:
+            _emit(log_cb, f"[WARN] Could not pull English TextMap .blk from CDN: {exc}")
+    if blk is None or not cfg.can_run_cli():
+        return {}, blk
+    tmp = Path(tempfile.mkdtemp(prefix="oz_tm_dec_"))
+    try:
+        cmd = cfg.build_cli_cmd([
+            cfg.to_cli_path(blk), cfg.to_cli_path(tmp),
+            "--game", "ZZZ", "--types", "TextAsset", "--export_type", "Raw",
+        ])
+        res = subprocess.run(
+            cmd, cwd=str(cfg.CLI_DIR), env=cfg.build_cli_env(),
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            **cfg.subprocess_no_window_kwargs(),
+        )
+        if res.returncode != 0:
+            return {}, blk
+        dats = sorted((p for p in tmp.rglob("*") if p.is_file()), key=lambda p: p.stat().st_size, reverse=True)
+        for dat in dats:
+            if dat.stat().st_size < 1_000_000:
+                continue
+            kv = parse_zzz_flatbuffer_textmap(dat.read_bytes())
+            if kv:
+                return kv, blk
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    return {}, blk
+
+
+def build_textmap_catalog_names(
+    game_root: Path | None = None,
+    map_dir: Path | None = None,
+    log_cb=None,
+) -> dict:
+    """Decode English TextMap to cache official W-Engine, Agent, and Cutscene subtitle metadata."""
+    groot = game_root or cfg.GAME_ROOT
+    mdir = map_dir or (cfg.CACHE_DIR / "asset_map")
+    mdir.mkdir(parents=True, exist_ok=True)
+    kv, blk = extract_english_textmap(groot, log_cb=log_cb)
+    if not kv or blk is None:
+        return load_textmap_catalog_names()
+
+    blk_rel = f"Blocks/Data/{blk.name}" if blk.parent.name == "Data" else f"Blocks/{blk.name}"
+    wengines: dict[str, dict[str, str]] = {}
+    for k, v in kv.items():
+        m = re.match(r"^Item_(Weapon_[A-Za-z0-9_]+)_Name$", k)
+        if not m or not v:
+            continue
+        wid = m.group(1)
+        owner = ""
+        m_id = re.match(r"^Weapon_[ABS]_(\d{4})$", wid)
+        if m_id:
+            aid = m_id.group(1)
+            prof = kv.get(f"Profile_323{aid}_name", "")
+            if prof.startswith("Agent Avatar:"):
+                owner = prof[len("Agent Avatar:"):].strip()
+            if not owner:
+                owner = kv.get(f"Partner_Name_{aid}", "").strip()
+            if not owner:
+                owner = kv.get(f"Chat_PartnerName_{aid}", "").strip()
+            if not owner:
+                owner = kv.get(f"Arcade_Player_Name_10{aid}", "").strip()
+        wengines[wid] = {"name": v, "owner": owner}
+
+    avatars: dict[str, str] = {}
+    for k, v in kv.items():
+        m = re.match(r"^(Avatar_(?:Male|Female)_Size\d+_[A-Za-z0-9]+)_(?:En_)?FullName$", k)
+        if m and v:
+            if "_En_FullName" in k:
+                avatars.setdefault(m.group(1), v)
+            else:
+                avatars[m.group(1)] = v
+
+    cs_count = sum(1 for k in kv if k.startswith(("CS_", "Cutscene")) or re.match(r"^CS\d", k))
+    doc = {
+        "version": 1,
+        "textmap_en_blk": blk_rel,
+        "total_text_entries": len(kv),
+        "cutscene_subtitle_count": cs_count,
+        "wengines": dict(sorted(wengines.items())),
+        "avatars": dict(sorted(avatars.items())),
+    }
+    _write_json_atomic(mdir / "oz_textmap_names.json", doc)
+    invalidate_index_cache()
+    _emit(
+        log_cb,
+        f"Decoded English TextMap ({blk_rel}): {len(kv):,} strings, "
+        f"{len(wengines)} W-Engines, {len(avatars)} Agents, {cs_count:,} cutscene subtitles",
+    )
+    return doc
 
 
 class _MediaCollector:
@@ -1546,7 +1820,15 @@ class _MediaCollector:
                 "count": 0,
                 "blks": set(),
                 "types": ["TextAsset"],
-                "name_pattern": "(?i)subtitle",
+                "name_pattern": r"(?i)(?:subtitle|^C\d{2,3}_CS\d{2,3})",
+                "samples": [],
+            },
+            "textmap_en": {
+                "label": "English Game Text & Dialogue (TextMap)",
+                "count": 0,
+                "blks": set(),
+                "types": ["TextAsset"],
+                "name_pattern": "",
                 "samples": [],
             },
             "cloth_configs": {
@@ -1571,6 +1853,14 @@ class _MediaCollector:
                 "blks": set(),
                 "types": ["TextAsset"],
                 "name_pattern": r"^(?:GroupGraph|DateGraph|DateBubbleGraph)_",
+                "samples": [],
+            },
+            "game_configs": {
+                "label": "Level, Ability & Combat Configs",
+                "count": 0,
+                "blks": set(),
+                "types": ["TextAsset"],
+                "name_pattern": r"^(?:Group|Floor|Stage|ViewObject|Card|Abyss|AbyssS2|ActivityBattleAbility)_",
                 "samples": [],
             },
         }
@@ -1620,10 +1910,12 @@ class _MediaCollector:
                 dp = self.data_packs["cloth_configs"]
             elif low.endswith(".human"):
                 dp = self.data_packs["human_configs"]
-            elif "subtitle" in low or (key and "subtitle" in key.lower()):
+            elif "subtitle" in low or _SUBTITLE_CLIP_NAME_RE.match(aname) or (key and "subtitle" in key.lower()):
                 dp = self.data_packs["subtitles"]
             elif aname.startswith(("GroupGraph_", "DateGraph_", "DateBubbleGraph_")):
                 dp = self.data_packs["story_graphs"]
+            elif _GAME_CFG_NAME_RE.match(aname):
+                dp = self.data_packs["game_configs"]
             else:
                 return
             dp["count"] += 1
@@ -1651,7 +1943,6 @@ class _MediaCollector:
         spine_out: dict[str, dict] = {}
         for sk, sp in sorted(self.spine.items()):
             blks = set(sp["blks"])
-            # Attach paired Texture2D .blks sharing the spine stem or stem_suffix
             t_hit = self.tex_blks_by_stem.get(sk)
             if t_hit:
                 blks.update(t_hit)
@@ -1683,13 +1974,37 @@ class _MediaCollector:
         # Merge known CameraAnim/SubtitleJSON blocks from sections index when present
         sub_sec = load_texture_sections().get("CameraAnim/SubtitleJSON")
         if isinstance(sub_sec, dict) and sub_sec.get("blocks"):
-            self.data_packs["subtitles"]["blks"].update(
+            sub_dp = self.data_packs["subtitles"]
+            sub_dp["blks"].update(
                 f"Blocks/{os.path.basename(b)}" if "/" not in str(b) else str(b)
                 for b in sub_sec["blocks"]
             )
-            for smp in sub_sec.get("samples", ())[:5]:
-                if len(self.data_packs["subtitles"]["samples"]) < 8:
-                    self.data_packs["subtitles"]["samples"].append(os.path.basename(smp))
+            for smp in sub_sec.get("samples", ())[:8]:
+                bs = os.path.basename(smp)
+                if bs not in sub_dp["samples"] and len(sub_dp["samples"]) < 8:
+                    sub_dp["samples"].append(bs)
+            if sub_dp["count"] == 0:
+                sub_dp["count"] = len(sub_sec.get("samples") or sub_dp["samples"])
+
+        # Enrich subtitles & textmap_en from cached English TextMap metadata when available
+        tm_doc = load_textmap_catalog_names()
+        tm_blk = str(tm_doc.get("textmap_en_blk") or "").strip()
+        tm_total = int(tm_doc.get("total_text_entries") or 0)
+        tm_cs = int(tm_doc.get("cutscene_subtitle_count") or 0)
+        if tm_blk:
+            self.data_packs["subtitles"]["blks"].add(tm_blk)
+            if tm_cs > 0:
+                self.data_packs["subtitles"]["count"] = max(self.data_packs["subtitles"]["count"], tm_cs) + len(
+                    self.data_packs["subtitles"]["samples"]
+                )
+            self.data_packs["textmap_en"]["blks"].add(tm_blk)
+            self.data_packs["textmap_en"]["count"] = max(self.data_packs["textmap_en"]["count"], tm_total)
+            if not self.data_packs["textmap_en"]["samples"]:
+                self.data_packs["textmap_en"]["samples"] = [
+                    "CS_00_00_010..CS_* (Cutscene subtitles)",
+                    "Item_Weapon_*_Name (W-Engines)",
+                    "Avatar_*_FullName (Agents)",
+                ]
 
         sorted_shaders = sorted(self.shader_blks, key=key_fn)
         sorted_fonts = sorted(self.font_blks, key=key_fn)
@@ -2770,6 +3085,114 @@ def build_supplementary_indexes_from_asset_map(
     return summary
 
 
+def rebuild_media_index_from_asset_map(
+    map_dir: Path | None = None,
+    game_root: Path | None = None,
+    log_cb=None,
+) -> dict:
+    """Rebuild ONLY oz_media_index.json, oz_textmap_names.json, and shaders_index_auto.json non-destructively.
+
+    Streams zzz_assets_map.json for TextAsset/Sprite/Texture2D/Font/Shader entries so existing
+    oz_characters_index.json, oz_entities_index.json, and oz_maps_index.json (including CAB IDs and
+    dep_blks/bundle_hashes) are preserved intact.
+    """
+    mdir = map_dir or (cfg.CACHE_DIR / "asset_map")
+    am_path = mdir / "zzz_assets_map.json"
+    if not am_path.is_file():
+        raise FileNotFoundError(f"Asset map not found: {am_path}")
+
+    groot = game_root or cfg.GAME_ROOT
+    if groot and groot.exists():
+        try:
+            build_textmap_catalog_names(groot, mdir, log_cb=log_cb)
+        except Exception as exc:
+            _emit(log_cb, f"[WARN] Could not refresh English TextMap metadata: {exc}")
+
+    precomputed_prio: dict[str, tuple[int, float]] = {}
+    if groot and groot.exists():
+        try:
+            _, _, precomputed_prio = cfg.collect_ordered_blks_with_prio(groot, use_cache=True)
+        except Exception:
+            precomputed_prio = {}
+
+    def _blk_prio(blk_rel: str) -> tuple[int, float]:
+        norm = blk_rel.replace("\\", "/")
+        rel_in_blocks = norm.split("Blocks/", 1)[-1] if "Blocks/" in norm else norm
+        base = Path(rel_in_blocks).name
+        hit = (
+            precomputed_prio.get(norm)
+            or precomputed_prio.get(rel_in_blocks)
+            or precomputed_prio.get("Blocks/" + rel_in_blocks)
+            or precomputed_prio.get(base)
+        )
+        return hit if hit is not None else (999999, 0.0)
+
+    media_collector = _MediaCollector()
+
+    def _blk_ref(src: str) -> str:
+        norm = src.replace("\\\\", "/").replace("\\", "/")
+        if "/Blocks/" in norm:
+            return "Blocks/" + norm.split("/Blocks/", 1)[1]
+        return os.path.basename(norm) or norm
+
+    cur_name = ""
+    cur_cont = ""
+    cur_src = ""
+    cur_type = ""
+
+    def _flush() -> None:
+        if cur_type in ("TextAsset", "Sprite", "Texture2D", "Font", "Shader"):
+            blk = _blk_ref(cur_src) if cur_src else ""
+            media_collector.feed(cur_type, cur_name, blk, cur_cont)
+
+    with am_path.open("r", encoding="utf-8", errors="ignore", buffering=4 * 1024 * 1024) as f:
+        for line in f:
+            s = line.strip()
+            if not s:
+                continue
+            c0 = s[0]
+            if c0 == '"':
+                if s.startswith('"Name":'):
+                    i = s.find('"', 7)
+                    j = s.rfind('"')
+                    cur_name = s[i + 1 : j] if j > i >= 0 else ""
+                elif s.startswith('"Container":'):
+                    i = s.find('"', 12)
+                    j = s.rfind('"')
+                    cur_cont = s[i + 1 : j] if j > i >= 0 else ""
+                elif s.startswith('"Source":'):
+                    i = s.find('"', 9)
+                    j = s.rfind('"')
+                    cur_src = s[i + 1 : j] if j > i >= 0 else ""
+                elif s.startswith('"Type":'):
+                    i = s.find('"', 7)
+                    j = s.rfind('"')
+                    cur_type = s[i + 1 : j] if j > i >= 0 else ""
+            elif c0 == "}":
+                _flush()
+                cur_name = cur_cont = cur_src = cur_type = ""
+
+    media_dict, _, sorted_shaders = media_collector.finalize(
+        sort_blk_fn=lambda b: (_blk_prio(b), b)
+    )
+    _write_json_atomic(mdir / "oz_media_index.json", media_dict)
+    if sorted_shaders:
+        _write_json_atomic(mdir / "shaders_index_auto.json", {"shaders": {"blocks": sorted_shaders}})
+
+    invalidate_index_cache()
+    cfg.release_os_memory()
+    summary = {
+        "spine": len(media_dict["spine"]),
+        "ui_sprite_packs": {k: v["count"] for k, v in media_dict["ui_sprites"].items()},
+        "data_packs": {k: v["count"] for k, v in media_dict["data_packs"].items()},
+        "shaders": len(sorted_shaders),
+    }
+    _emit(log_cb, f"Rebuilt oz_media_index.json: {len(media_dict['spine'])} spine, "
+                   f"{len(media_dict['ui_sprites'])} sprite buckets, "
+                   f"subtitles={media_dict['data_packs'].get('subtitles', {}).get('count', 0)}")
+    return summary
+
+
 def _blk_rel_for_state(p: Path, common_base: Path) -> str:
     try:
         return p.resolve().relative_to(common_base).as_posix()
@@ -3477,6 +3900,7 @@ def validate_and_repair_indexes(
         "anim_counts_fixed": 0,
         "maps_merged": 0,
         "compat_synced": 0,
+        "media_repaired": 0,
     }
     report: dict = {
         "map_dir": str(mdir),
@@ -3583,7 +4007,19 @@ def validate_and_repair_indexes(
         if isinstance(weapons, dict):
             for k in list(weapons):
                 v = weapons.get(k)
-                if not isinstance(v, dict) or not _is_zero_mesh_rec(v):
+                if not isinstance(v, dict):
+                    continue
+                if re.search(r"_Transform_(?:Idle|Loop|Start)$", k, re.IGNORECASE):
+                    parent_k = re.sub(r"_Transform_(?:Idle|Loop|Start)$", "", k, flags=re.IGNORECASE)
+                    if parent_k in weapons and isinstance(weapons[parent_k], dict):
+                        _fold_anim_into(weapons[parent_k], v)
+                        repaired["wengine_anims_folded"] += 1
+                    weapons.pop(k, None)
+                    repaired["entity_leaks_removed"] += 1
+                    report["pruned_keys"].append(f"weapons:{k}")
+                    dirty_ents = True
+                    continue
+                if not _is_zero_mesh_rec(v):
                     continue
                 wm = _WENGINE_ANI_RE.match(k)
                 if wm or "_Ani_" in k:
@@ -4182,6 +4618,89 @@ def validate_and_repair_indexes(
         if any(v > 0 for v in repaired.values()):
             invalidate_index_cache()
 
+        # Pass 5: Repair oz_media_index.json subtitles pattern/blocks & textmap_en metadata
+        media_p = mdir / "oz_media_index.json"
+        if fix and media_p.is_file():
+            try:
+                media_doc = json.loads(media_p.read_text(encoding="utf-8", errors="ignore"))
+                dpacks = media_doc.get("data_packs") if isinstance(media_doc, dict) else None
+                if isinstance(dpacks, dict):
+                    dirty_media = False
+                    tm_doc = load_textmap_catalog_names()
+                    tm_blk = str(tm_doc.get("textmap_en_blk") or "").strip()
+                    tm_total = int(tm_doc.get("total_text_entries") or 0)
+                    tm_cs = int(tm_doc.get("cutscene_subtitle_count") or 0)
+                    sub_sec = load_texture_sections().get("CameraAnim/SubtitleJSON")
+
+                    sub_dp = dpacks.get("subtitles")
+                    if isinstance(sub_dp, dict):
+                        want_pat = r"(?i)(?:subtitle|^C\d{2,3}_CS\d{2,3})"
+                        if sub_dp.get("name_pattern") != want_pat:
+                            sub_dp["name_pattern"] = want_pat
+                            dirty_media = True
+                        blks_s = list(sub_dp.get("blks") or [])
+                        samples_s = list(sub_dp.get("samples") or [])
+                        timing_cnt = 0
+                        if isinstance(sub_sec, dict) and sub_sec.get("blocks"):
+                            for sb in sub_sec["blocks"]:
+                                sb_rel = f"Blocks/{os.path.basename(sb)}" if "/" not in str(sb) else str(sb)
+                                if sb_rel not in blks_s:
+                                    blks_s.append(sb_rel)
+                                    dirty_media = True
+                            for smp in sub_sec.get("samples", ())[:8]:
+                                bs = os.path.basename(smp)
+                                if bs not in samples_s and len(samples_s) < 8:
+                                    samples_s.append(bs)
+                                    dirty_media = True
+                            timing_cnt = len(sub_sec.get("samples") or samples_s)
+                        if tm_blk and tm_blk not in blks_s:
+                            blks_s.append(tm_blk)
+                            dirty_media = True
+                        want_cnt = (tm_cs + timing_cnt) if tm_cs > 0 else max(int(sub_dp.get("count") or 0), timing_cnt)
+                        if blks_s != list(sub_dp.get("blks") or []):
+                            sub_dp["blks"] = blks_s
+                            dirty_media = True
+                        if samples_s != list(sub_dp.get("samples") or []):
+                            sub_dp["samples"] = samples_s
+                            dirty_media = True
+                        if want_cnt > int(sub_dp.get("count") or 0):
+                            sub_dp["count"] = want_cnt
+                            dirty_media = True
+                        if dirty_media:
+                            repaired["media_repaired"] += 1
+
+                    if tm_blk and tm_total > 0:
+                        tm_dp = dpacks.get("textmap_en")
+                        need_tm_write = (
+                            not isinstance(tm_dp, dict)
+                            or int(tm_dp.get("count") or 0) < tm_total
+                            or tm_blk not in (tm_dp.get("blks") or [])
+                        )
+                        if need_tm_write:
+                            new_blks = list((tm_dp or {}).get("blks") or [])
+                            if tm_blk not in new_blks:
+                                new_blks.append(tm_blk)
+                            dpacks["textmap_en"] = {
+                                "label": "English Game Text & Dialogue (TextMap)",
+                                "count": max(int((tm_dp or {}).get("count") or 0), tm_total),
+                                "blks": new_blks,
+                                "types": ["TextAsset"],
+                                "name_pattern": "",
+                                "samples": list((tm_dp or {}).get("samples") or [
+                                    "CS_00_00_010..CS_* (Cutscene subtitles)",
+                                    "Item_Weapon_*_Name (W-Engines)",
+                                    "Avatar_*_FullName (Agents)",
+                                ]),
+                            }
+                            dirty_media = True
+                            repaired["media_repaired"] += 1
+
+                    if dirty_media:
+                        _write_json_atomic(media_p, media_doc)
+                        invalidate_index_cache()
+            except Exception:
+                pass
+
     rem_zero_chars = [ck for ck, cv in chars_dict.items() if isinstance(cv, dict) and _is_zero_mesh_rec(cv)]
     rem_zero_ents = {
         cat_k: sum(
@@ -4208,7 +4727,8 @@ def validate_and_repair_indexes(
         f"[Validate] Checked {report['checked']['characters']} chars, {report['checked']['maps']} maps | "
         f"repaired: chars={repaired['chars_repaired_models']}, leaks_removed={repaired['entity_leaks_removed']}, "
         f"wengine_anims={repaired['wengine_anims_folded']}, stubs_pruned={repaired['stubs_pruned']}, "
-        f"ent_deps={repaired['entities_repaired_mesh_deps']}, remaining_zero_chars={len(rem_zero_chars)}",
+        f"ent_deps={repaired['entities_repaired_mesh_deps']}, media={repaired['media_repaired']}, "
+        f"remaining_zero_chars={len(rem_zero_chars)}",
     )
     return report
 

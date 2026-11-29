@@ -21,6 +21,8 @@ from .containers import extract_bnk_wems, parse_akpk, parse_bnk
 from .indexer import (
     _emit,
     _retarget_cab_map_base,
+    extract_english_textmap,
+    find_english_textmap_blk,
     load_character_index,
     load_curated_map_index,
     load_font_blocks,
@@ -1027,19 +1029,23 @@ def _has_base_tex(mat):
                     return True
     return False
 
-def _img_has_alpha(img):
+def _img_alpha_stats(img):
     if img is None or img.depth not in (32, 64, 128) or not img.has_data:
-        return False
+        return (1.0, 1.0)
     try:
         px = img.pixels
         n = len(px)
         step = max(4, (n // 4096) * 4)
-        for i in range(3, n, step):
-            if px[i] < 0.98:
-                return True
+        vals = [px[i] for i in range(3, n, step)]
+        if vals:
+            return (min(vals), sum(vals) / len(vals))
     except Exception:
         pass
-    return False
+    return (1.0, 1.0)
+
+def _img_has_alpha(img):
+    min_a, _mean_a = _img_alpha_stats(img)
+    return min_a < 0.98
 
 # Scan PNGs and Material JSONs across both _char_dir and its parent for diffuse & normal maps
 _png_roots = [_char_dir]
@@ -1063,6 +1069,7 @@ for _p in _all_pngs:
 
 _mat_diff_json = dict(_mat_to_tex)
 _mat_norm_json = {}
+_mat_meta_json = {}
 _DIFF_SLOTS = ('_MainTex', '_BaseMap', '_BaseColorMap', '_Diffuse', '_Albedo', '_MainTex0', '_BaseColor', '_ColorMap')
 _NORM_SLOTS = ('_LightTex', '_BumpMap', '_NormalMap', '_NormalTex', '_Normal')
 for _mp in _all_mat_jsons:
@@ -1070,12 +1077,34 @@ for _mp in _all_mat_jsons:
         _md = _json.loads(_mp.read_text(encoding='utf-8', errors='ignore'))
     except Exception:
         continue
-    _tenv = (_md.get('m_SavedProperties') or {}).get('m_TexEnvs') or {}
-    if not isinstance(_tenv, dict):
-        continue
+    _sp = _md.get('m_SavedProperties') or {}
+    _tenv = _sp.get('m_TexEnvs') or {}
+    _fl = _sp.get('m_Floats') or {}
+    _sh = str(((_md.get('m_Shader') or {}).get('Name')) or '').lower()
     _mkeys = [_mp.stem.lower()]
     if _md.get('m_Name'):
         _mkeys.append(str(_md['m_Name']).lower())
+    if isinstance(_fl, dict):
+        _raw_clip = float(_fl.get('_AlphaClip', 0.0)) >= 0.5
+        _cutoff = float(_fl.get('_Cutoff', 0.5))
+        _raw_blend = float(_fl.get('_Blend', 0.0)) >= 0.5
+        _is_trans_sh = 'transparent' in _sh
+        if _is_trans_sh and _raw_clip and _cutoff >= 0.95:
+            _raw_clip = False
+            _is_blend = True
+        else:
+            _is_blend = _raw_blend or _is_trans_sh or ('water' in _sh)
+        _meta_rec = {
+            'shader': _sh,
+            'alpha_clip': _raw_clip,
+            'cutoff': _cutoff,
+            'blend': _is_blend,
+            'double_sided': float(_fl.get('_Cull', 2.0)) < 0.5,
+        }
+        for _mk in _mkeys:
+            _mat_meta_json.setdefault(_mk, _meta_rec)
+    if not isinstance(_tenv, dict):
+        continue
     for _sl in _DIFF_SLOTS:
         _tv = _tenv.get(_sl)
         if isinstance(_tv, dict):
@@ -1172,13 +1201,31 @@ if _allow_fuzzy and _png_by_stem:
         tex = nt.nodes.new('ShaderNodeTexImage')
         tex.image = img
         nt.links.new(tex.outputs['Color'], bsdf.inputs['Base Color'])
-        is_trans_hint = is_sky or is_cutout or any(t in nl for t in ('decal', 'glass', 'eff', 'fx', 'floodlight'))
-        if is_trans_hint and _img_has_alpha(img):
-            nt.links.new(tex.outputs['Alpha'], bsdf.inputs['Alpha'])
-            if hasattr(mat, 'blend_method'):
-                mat.blend_method = 'CLIP' if (is_cutout or 'decal' in nl) else 'BLEND'
-            if hasattr(mat, 'alpha_threshold'):
-                mat.alpha_threshold = 0.45
+        _obj_clean = _re.sub(r'\.[0-9]+$', '', obj_name.lower())
+        _gm = _mat_meta_json.get(_obj_clean) or _mat_meta_json.get('mat_' + _obj_clean)
+        _min_a, _mean_a = _img_alpha_stats(img)
+        if _gm is not None:
+            if _gm['alpha_clip'] and _min_a < 0.98:
+                nt.links.new(tex.outputs['Alpha'], bsdf.inputs['Alpha'])
+                if hasattr(mat, 'blend_method'):
+                    mat.blend_method = 'CLIP'
+                if hasattr(mat, 'alpha_threshold'):
+                    mat.alpha_threshold = _gm['cutoff']
+            elif _gm['blend'] and _min_a < 0.98:
+                nt.links.new(tex.outputs['Alpha'], bsdf.inputs['Alpha'])
+                if hasattr(mat, 'blend_method'):
+                    mat.blend_method = 'BLEND'
+            if _gm['double_sided']:
+                mat.use_backface_culling = False
+        else:
+            is_trans_hint = is_sky or any(t in nl for t in ('decal', 'glass', 'eff', 'fx', 'floodlight'))
+            has_real_cutout = is_cutout and (_min_a < 0.25 and _mean_a < 0.96)
+            if (is_trans_hint and _min_a < 0.98) or has_real_cutout:
+                nt.links.new(tex.outputs['Alpha'], bsdf.inputs['Alpha'])
+                if hasattr(mat, 'blend_method'):
+                    mat.blend_method = 'CLIP' if (has_real_cutout or 'decal' in nl) else 'BLEND'
+                if hasattr(mat, 'alpha_threshold'):
+                    mat.alpha_threshold = 0.45
         if is_sky or is_cutout:
             mat.use_backface_culling = False
         _mat_cache[key] = mat
@@ -1232,18 +1279,42 @@ for mat in bpy.data.materials:
     nt = mat.node_tree
     bsdf = next((n for n in nt.nodes if n.type == 'BSDF_PRINCIPLED'), None)
     ml = mat.name.lower()
-    is_alpha_mat = any(t in ml for t in ('hair', 'lash', 'eye', 'leaf', 'tree', 'plant', 'bush', 'grass', 'foliage', 'sky', 'decal', 'glass', 'fx', 'eff'))
+    _ml_clean = _re.sub(r'\.[0-9]+$', '', ml)
+    _gm = _mat_meta_json.get(_ml_clean) or _mat_meta_json.get('mat_' + _ml_clean)
+    is_cutout_m = any(t in ml for t in ('hair', 'lash', 'leaf', 'tree', 'plant', 'bush', 'grass', 'foliage'))
+    is_trans_m = any(t in ml for t in ('sky', 'decal', 'glass', 'fx', 'eff'))
 
-    # Clean Alpha links on opaque materials so ZZZ packed alpha maps do not turn models translucent
+    # Clean Alpha links using Unity Material JSONs so ZZZ shader mask alpha channels stay OPAQUE
     if bsdf and 'Alpha' in bsdf.inputs:
         for _lk in list(bsdf.inputs['Alpha'].links):
             _src_img = getattr(_lk.from_node, 'image', None)
+            _min_a, _mean_a = _img_alpha_stats(_src_img)
             if not _is_char_dir:
                 nt.links.remove(_lk)
-            elif not (is_alpha_mat and _img_has_alpha(_src_img)):
+            elif _gm is not None:
+                if _gm['alpha_clip'] and _min_a < 0.98:
+                    if hasattr(mat, 'blend_method'):
+                        mat.blend_method = 'CLIP'
+                    if hasattr(mat, 'alpha_threshold'):
+                        mat.alpha_threshold = _gm['cutoff']
+                elif _gm['blend'] and _min_a < 0.98:
+                    if hasattr(mat, 'blend_method'):
+                        mat.blend_method = 'BLEND'
+                else:
+                    nt.links.remove(_lk)
+            elif is_trans_m and _min_a < 0.98:
+                pass
+            elif is_cutout_m and _min_a < 0.25 and _mean_a < 0.96:
+                if hasattr(mat, 'blend_method'):
+                    mat.blend_method = 'CLIP'
+                if hasattr(mat, 'alpha_threshold'):
+                    mat.alpha_threshold = 0.45
+            else:
                 nt.links.remove(_lk)
         if hasattr(mat, 'blend_method') and not bsdf.inputs['Alpha'].is_linked:
             mat.blend_method = 'OPAQUE'
+    if _gm is not None and _gm['double_sided']:
+        mat.use_backface_culling = False
 
     # Find linked Base Color image
     base_img = None
@@ -3061,22 +3132,105 @@ def export_data_pack(
     out_dir: Path,
     log_cb=None,
 ) -> int:
-    """Export an indexed TextAsset/Shader data pack (subtitles, .cloth, .human, dialogue graphs, shaders)."""
+    """Export an indexed TextAsset/Shader data pack (subtitles, textmap_en, .cloth, .human, dialogue graphs, shaders)."""
     data_map = load_oz_media_index().get("data_packs") or {}
     key = pack_key if pack_key in data_map else next((k for k in data_map if k.lower() == pack_key.lower()), None)
     if key is None:
-        raise KeyError(f"Data pack '{pack_key}' not found in oz_media_index.json")
-    info = data_map[key]
+        if pack_key.lower() == "textmap_en":
+            key = "textmap_en"
+            info = {"label": "English Game Text & Dialogue (TextMap)", "blks": [], "types": ["TextAsset"], "name_pattern": ""}
+        else:
+            raise KeyError(f"Data pack '{pack_key}' not found in oz_media_index.json")
+    else:
+        info = data_map[key]
     blks = list(info.get("blks") or [])
     if not blks and key == "shaders":
         blks = load_shader_blocks()
+    dest = out_dir / "Data" / key
+
+    if key == "subtitles":
+        dest.mkdir(parents=True, exist_ok=True)
+        non_data_blks = [b for b in blks if "/data/" not in str(b).replace("\\", "/").lower()]
+        data_blks = [b for b in blks if "/data/" in str(b).replace("\\", "/").lower()]
+        resolved_timing = (
+            ensure_required_blks(
+                game_root, non_data_blks, include_deps=False, log_cb=log_cb, label="Data subtitles", sync_index=False
+            )
+            if non_data_blks
+            else []
+        )
+        if data_blks and find_english_textmap_blk(game_root) is None:
+            ensure_required_blks(
+                game_root, data_blks, include_deps=False, log_cb=log_cb, label="Data subtitles (TextMap)", sync_index=False
+            )
+        rc_timing = 0
+        timing_files: list[Path] = []
+        if resolved_timing:
+            timing_dir = dest / "timing_json"
+            _emit(log_cb, f"Exporting Subtitle timing JSONs ({len(resolved_timing)} .blk(s)) -> {timing_dir}")
+            rc_timing = export_blks_batch(
+                resolved_timing,
+                timing_dir,
+                types=["TextAsset"],
+                export_mode="Convert",
+                name_filter=r"(?i)(?:subtitle|^C\d{2,3}_CS\d{2,3})",
+                log_cb=log_cb,
+            )
+            timing_files = [p for p in timing_dir.rglob("*") if p.is_file()]
+        kv, en_blk = extract_english_textmap(game_root, log_cb=log_cb)
+        wrote_tm = False
+        if kv:
+            cs_groups: dict[str, dict[str, str]] = {}
+            dialogue_lines: dict[str, str] = {}
+            txt_lines: list[str] = []
+            for k in sorted(kv):
+                v = kv[k]
+                if k.startswith(("CS_", "Cutscene")) or re.match(r"^CS\d", k):
+                    parts = k.split("_")
+                    grp_k = "_".join(parts[:3]) if len(parts) >= 3 else parts[0]
+                    cs_groups.setdefault(grp_k, {})[k] = v
+                elif k.startswith(("Main_", "GalGame_", "PartnerTalk_", "Side_", "Companion_", "Comic_")) and v:
+                    dialogue_lines[k] = v
+            (dest / "cutscene_subtitles_en.json").write_text(
+                json.dumps(cs_groups, indent=2, ensure_ascii=False), encoding="utf-8"
+            )
+            for grp_k in sorted(cs_groups):
+                txt_lines.append(f"=== {grp_k} ===")
+                for lk, lv in cs_groups[grp_k].items():
+                    txt_lines.append(f"{lk}: {lv}")
+                txt_lines.append("")
+            (dest / "cutscene_subtitles_en.txt").write_text("\n".join(txt_lines), encoding="utf-8")
+            (dest / "dialogue_subtitles_en.json").write_text(
+                json.dumps(dialogue_lines, indent=2, ensure_ascii=False), encoding="utf-8"
+            )
+            wrote_tm = True
+            cs_total = sum(len(g) for g in cs_groups.values())
+            _emit(
+                log_cb,
+                f"Decoded English subtitles from {en_blk.name if en_blk else 'TextMap'}: "
+                f"{cs_total:,} cutscene lines + {len(dialogue_lines):,} dialogue lines -> {dest}",
+            )
+        if wrote_tm or timing_files:
+            return 0
+        return rc_timing or 1
+
+    if key == "textmap_en":
+        dest.mkdir(parents=True, exist_ok=True)
+        kv, en_blk = extract_english_textmap(game_root, log_cb=log_cb)
+        if not kv:
+            _emit(log_cb, "[WARN] Could not locate or decode English TextMap in Blocks/Data/*.blk.")
+            return 1
+        out_json = dest / "textmap_en.json"
+        out_json.write_text(json.dumps(dict(sorted(kv.items())), indent=2, ensure_ascii=False), encoding="utf-8")
+        _emit(log_cb, f"Exported {len(kv):,} English TextMap entries ({en_blk.name if en_blk else 'TextMap'}) -> {out_json}")
+        return 0
+
     resolved = ensure_required_blks(
         game_root, blks, include_deps=False, log_cb=log_cb, label=f"Data {key}", sync_index=False
     )
     if not resolved:
         raise FileNotFoundError(f"No .blk files resolved for data pack '{key}' under {game_root}")
     types = list(info.get("types") or ["TextAsset"])
-    dest = out_dir / "Data" / key
     _emit(log_cb, f"Exporting Data Pack '{info.get('label', key)}' ({len(resolved)} .blk(s)) -> {dest}")
     return export_blks_batch(
         resolved,
