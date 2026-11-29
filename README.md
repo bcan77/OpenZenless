@@ -58,7 +58,7 @@
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <h4>Automatic Sorting and Categorisatiom</h4>
+      <h4>Automatic Sorting and Categorisation</h4>
       Built on the <code>OpenZenless v5 Viewer/Indexer</code>, the UI allows the user to easily export any asset needed without searching for specific blocks, and makes for a seamless import-to-result experience. The exported files are also categorised like mass audio exports auto-sorting to their respective characters!
     </td>
     <td width="50%" valign="top">
