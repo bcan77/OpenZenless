@@ -130,20 +130,23 @@ flowchart LR
 
 ## 📸 Screenshots
 
-> [!NOTE]
-> Screenshots below are from an earlier build and will be refreshed to showcase the updated Native 3D Viewer, Toon Shaders, W-Engine catalog, and Source Manager UI. (soon™)
-
 <details open>
-  <summary><strong>GUI Previews (Basic Mode • Advanced Mode • Batch Export)</strong></summary>
+  <summary><strong>GUI Previews (Basic Mode • Native 3D Viewer • Advanced Mode • Batch Export • Game Sources)</strong></summary>
 
-  ### Basic Mode (Organized Asset Browser)
+  ### Basic Mode (Curated Asset Browser, Enka Portraits & Inspector)
   ![OpenZenless Basic Mode](docs/screenshots/basic_mode.png)
+
+  ### Native 3D Viewer (OpenGL 4.6, Toon Shaders & Weapons)
+  ![OpenZenless Native 3D Viewer](docs/screenshots/viewer_3d.png)
 
   ### Advanced Mode (OpenIV-Style Container & Hex Inspector)
   ![OpenZenless Advanced Mode](docs/screenshots/advanced_mode.png)
 
   ### Batch & Pipeline Export Wizard
   ![OpenZenless Batch Export](docs/screenshots/batch_export.png)
+
+  ### Game Sources (On-Demand CDN, Local Builds, Bulk CDN & ADB)
+  ![OpenZenless Game Sources](docs/screenshots/game_sources.png)
 </details>
 
 ---
