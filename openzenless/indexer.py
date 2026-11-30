@@ -496,8 +496,8 @@ def _load_json_cached(path: Path, cache_key: str, postprocess=None, default=None
         if res is not None:
             _INDEX_JSON_CACHE[cache_key] = (sig, res)
             return res
-    except Exception:
-        pass
+    except Exception as exc:
+        cfg.get_logger(__name__).debug("Failed reading JSON cache %s: %s", path, exc)
     return default
 
 
@@ -797,14 +797,17 @@ def load_wwise_mapper():
 
 
 def load_character_names() -> dict[str, str]:
-    p = cfg.EXTRACTOR_ROOT / "data" / "character_names.json"
-    if not p.exists():
-        return {}
-    try:
-        data = json.loads(p.read_text(encoding="utf-8", errors="ignore"))
-        return {k: v for k, v in data.items() if isinstance(v, str)}
-    except Exception:
-        return {}
+    for p in (
+        cfg.CHARACTER_NAMES_FILE,
+        cfg.EXTRACTOR_ROOT / "data" / "character_names.json",
+    ):
+        if p.exists():
+            try:
+                data = json.loads(p.read_text(encoding="utf-8", errors="ignore"))
+                return {k: v for k, v in data.items() if isinstance(v, str)}
+            except Exception as exc:
+                cfg.get_logger(__name__).debug("Failed reading character names %s: %s", p, exc)
+    return {}
 
 
 def load_texture_sections() -> dict[str, dict]:
@@ -3253,28 +3256,6 @@ def build_asset_map(
 
     _prog(5, f"Mapping assets for {files_root}...")
 
-    lib_dir = cfg.EXTRACTOR_ROOT / "lib"
-    ran_scripts = []
-    for script_name in ("build_asset_map.py", "map_assets.py", "build_character_catalog.py", "build_viewer_data.py"):
-        s = lib_dir / script_name
-        if s.is_file():
-            _prog(15, f"Running {script_name}...")
-            _emit(log_cb, f"$ {sys.executable} {s}")
-            proc = subprocess.Popen(
-                [sys.executable, str(s)],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                bufsize=1,
-                **cfg.subprocess_no_window_kwargs(),
-            )
-            assert proc.stdout is not None
-            for line in proc.stdout:
-                _emit(log_cb, line.rstrip("\n"))
-            ran_scripts.append({"script": script_name, "rc": proc.wait()})
-
     _prog(25, "Scanning .blk containers (res_version_persist + APK priority)...")
     common_base, blk_files, precomputed_prio = cfg.collect_ordered_blks_with_prio(game_root, use_cache=False)
     if not blk_files and files_root.exists():
@@ -3563,7 +3544,6 @@ def build_asset_map(
         "fallback_characters": len(chars_fallback),
         "fallback_stages": len(stages_fallback),
         "user_skipped": False if prev_good else was_cancelled,
-        "ran_scripts": ran_scripts,
         "built_at": int(time.time()),
     }
     (map_dir / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")

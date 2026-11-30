@@ -10,7 +10,6 @@ import stat
 import subprocess
 import sys
 import tarfile
-import tempfile
 import threading
 import time
 import urllib.request
@@ -66,7 +65,7 @@ def _download_url(
     part = dest.with_name(dest.name + ".part")
     tag = label or dest.name
     _emit(log_cb, f"Downloading {tag}: {url}")
-    req = urllib.request.Request(url, headers={"User-Agent": "OpenZenless/0.4"})
+    req = urllib.request.Request(url, headers={"User-Agent": cfg.http_user_agent()})
     start_t = time.monotonic()
     last_cb_t = 0.0
     last_log_pct = -10
@@ -411,9 +410,23 @@ def _patch_animestudio_cli(studio_dir: Path, log_cb=None) -> bool:
             return
         txt = p.read_text(encoding="utf-8", errors="replace")
         orig = txt
+        applied_news: set[str] = set()
         for old, new in replacements:
             if new not in txt and old in txt:
                 txt = txt.replace(old, new, 1)
+                applied_news.add(new)
+        missed = []
+        for idx, (old, new) in enumerate(replacements):
+            if new in txt or old in txt:
+                continue
+            superseded = any(new in old_j and (new_j in txt or new_j in applied_news) for old_j, new_j in replacements[idx + 1 :])
+            if not superseded:
+                missed.append(idx + 1)
+        if missed:
+            _emit(
+                log_cb,
+                f"[WARN] Patch target(s) {missed} did not match in {rel} (upstream AnimeStudio may have changed formatting).",
+            )
         if txt != orig:
             p.write_text(txt, encoding="utf-8")
             _emit(log_cb, f"Patched {rel}")
@@ -4065,6 +4078,11 @@ def ensure_runtime_python_packages(log_cb=None) -> bool:
     cmd = [sys.executable, "-m", "pip", "install", "--quiet", *missing]
     rc = _stream_cmd(cmd, log_cb=log_cb)
     if rc != 0:
+        uv_bin = shutil.which("uv") or str(cfg.TOOLS_DIR / "uv" / ("uv.exe" if cfg.is_windows() else "uv"))
+        if Path(uv_bin).is_file():
+            _emit(log_cb, f"Trying `uv pip install` for missing Python package(s)...")
+            rc = _stream_cmd([str(uv_bin), "pip", "install", "--python", sys.executable, *missing], log_cb=log_cb)
+    if rc != 0:
         _emit(log_cb, f"Retrying pip install with --no-cache-dir (previous rc={rc})...")
         rc = _stream_cmd([sys.executable, "-m", "pip", "install", "--no-cache-dir", "--quiet", *missing], log_cb=log_cb)
     return rc == 0
@@ -4138,7 +4156,7 @@ def ensure_wine(log_cb=None, progress_cb=None, cancel_event: threading.Event | N
     _emit(log_cb, "Querying latest Kron4ek portable WoW64 Wine release...")
     req = urllib.request.Request(
         "https://api.github.com/repos/Kron4ek/Wine-Builds/releases/latest",
-        headers={"User-Agent": "OpenZenless/0.4"},
+        headers={"User-Agent": cfg.http_user_agent()},
     )
     with urllib.request.urlopen(req, timeout=20) as resp:
         rel = json.loads(resp.read().decode("utf-8", errors="replace"))
@@ -4200,7 +4218,7 @@ def ensure_blender(log_cb=None, progress_cb=None, cancel_event: threading.Event 
         return None
 
     idx_url = "https://download.blender.org/release/Blender4.2/"
-    req = urllib.request.Request(idx_url, headers={"User-Agent": "OpenZenless/0.4"})
+    req = urllib.request.Request(idx_url, headers={"User-Agent": cfg.http_user_agent()})
     with urllib.request.urlopen(req, timeout=20) as resp:
         html = resp.read().decode("utf-8", errors="ignore")
 

@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "openzenless"
+version = "0.5.0rc1"
+description = "OpenIV-style proprietary file viewer, audio organizer, native 3D studio & batch exporter for Zenless Zone Zero"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { file = "LICENSE" }
+dependencies = [
+    "PySide6>=6.6.0",
+    "PySide6-Addons>=6.6.0",
+    "Pillow>=10.0.0",
+    "numpy>=1.24.0",
+    "PyOpenGL>=3.1.6",
+    "pygltflib>=1.16.0",
+    "zstandard>=0.22.0; python_version < '3.14'",
+]
+
+[project.scripts]
+openzenless = "openzenless.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["openzenless*"]

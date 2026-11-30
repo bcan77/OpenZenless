@@ -179,13 +179,16 @@ _install_with_uv() {
 }
 
 _download_uv() {
-  local arch target_triple url tmp_dir tmp_tar found_uv
+  local sys arch target_triple url tmp_dir tmp_tar found_uv
+  sys="$(uname -s)"
   arch="$(uname -m)"
-  case "$arch" in
-    x86_64|amd64) target_triple="uv-x86_64-unknown-linux-gnu.tar.gz" ;;
-    aarch64|arm64) target_triple="uv-aarch64-unknown-linux-gnu.tar.gz" ;;
+  case "${sys}:${arch}" in
+    Linux:x86_64|Linux:amd64) target_triple="uv-x86_64-unknown-linux-gnu.tar.gz" ;;
+    Linux:aarch64|Linux:arm64) target_triple="uv-aarch64-unknown-linux-gnu.tar.gz" ;;
+    Darwin:x86_64|Darwin:amd64) target_triple="uv-x86_64-apple-darwin.tar.gz" ;;
+    Darwin:arm64|Darwin:aarch64) target_triple="uv-aarch64-apple-darwin.tar.gz" ;;
     *)
-      _log "Unsupported architecture '$arch' for automatic uv download."
+      _log "Unsupported platform '${sys}/${arch}' for automatic uv download."
       return 1
       ;;
   esac

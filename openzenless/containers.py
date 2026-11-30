@@ -1,8 +1,6 @@
 """Binary container inspection, AKPK (.pck) parsing, and .blk JSON scanning."""
 from __future__ import annotations
 
-import os
-import shutil
 import struct
 import subprocess
 from pathlib import Path

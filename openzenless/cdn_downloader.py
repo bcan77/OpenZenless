@@ -100,7 +100,7 @@ def _emit_log(log_cb: Callable[[str], None] | None, msg: str) -> None:
 
 
 def _http_get_bytes(url: str, timeout: int = 25) -> bytes:
-    req = urllib.request.Request(url, headers={"User-Agent": "OpenZenless/0.3"})
+    req = urllib.request.Request(url, headers={"User-Agent": cfg.http_user_agent()})
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         return resp.read()
 
@@ -114,7 +114,7 @@ _ZSTD_INSTALL_ATTEMPTED = False
 
 
 def _zstd_decompress(data: bytes) -> bytes:
-    """Decompress zstd bytes via Python 3.14 stdlib, `zstandard` package (auto-installed if missing), or `zstd` CLI."""
+    """Decompress zstd bytes via Python 3.14 stdlib, `zstandard` package (via tools installer if missing), or `zstd` CLI."""
     global _ZSTD_INSTALL_ATTEMPTED
     try:
         import compression.zstd as _cz  # type: ignore
@@ -141,16 +141,13 @@ def _zstd_decompress(data: bytes) -> bytes:
     if not _ZSTD_INSTALL_ATTEMPTED and sys.version_info < (3, 14):
         _ZSTD_INSTALL_ATTEMPTED = True
         try:
-            subprocess.run(
-                [sys.executable, "-m", "pip", "install", "--quiet", "zstandard>=0.22.0"],
-                capture_output=True,
-                timeout=90,
-                **cfg.subprocess_no_window_kwargs(),
-            )
-            import zstandard as _zs  # type: ignore
-            return _zs.ZstdDecompressor().decompress(data)
-        except Exception:
-            pass
+            from . import tools
+
+            if tools.ensure_runtime_python_packages():
+                import zstandard as _zs  # type: ignore
+                return _zs.ZstdDecompressor().decompress(data)
+        except Exception as exc:
+            cfg.get_logger(__name__).warning("zstandard fallback install failed: %s", exc)
     raise RuntimeError(
         "No zstd decompressor available. Upgrade Python to 3.14+, install `zstandard` (`pip install zstandard`), "
         "or install the `zstd` CLI tool."

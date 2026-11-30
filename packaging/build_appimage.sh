@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-VERSION="${1:-0.4.0-N29.11-01}"
+VERSION="${1:-0.5.0-v1PR}"
 ARCH="${ARCH:-$(uname -m)}"
 APPDIR="$ROOT/dist/OpenZenless.AppDir"
 OUT_APPIMAGE="$ROOT/dist/OpenZenless-${VERSION}-${ARCH}.AppImage"

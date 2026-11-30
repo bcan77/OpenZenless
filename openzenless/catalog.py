@@ -7,7 +7,6 @@ inherit their base character's animation clips, and filters curated maps cleanly
 """
 from __future__ import annotations
 
-import collections
 import json
 import re
 from pathlib import Path

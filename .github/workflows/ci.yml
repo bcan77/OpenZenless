@@ -1,0 +1,72 @@
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+
+jobs:
+  verify:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python-version: ["3.12"]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Syntax check all Python modules
+        shell: python
+        run: |
+          import pathlib, py_compile
+          files = sorted(list(pathlib.Path("openzenless").glob("*.py")) + list(pathlib.Path("tests").glob("*.py")) + [pathlib.Path("openzenless.py")])
+          for f in files:
+              py_compile.compile(str(f), doraise=True)
+          print(f"Compiled {len(files)} Python file(s) successfully.")
+
+      - name: Check CLI version flag
+        run: python openzenless.py --version
+
+      - name: Check unused imports (AST)
+        shell: python
+        run: |
+          import ast, pathlib
+          bad = {}
+          for p in sorted(pathlib.Path("openzenless").glob("*.py")):
+              if p.name == "blender_convert.py":
+                  continue
+              tree = ast.parse(p.read_text(encoding="utf-8"))
+              imports = {}
+              for n in ast.walk(tree):
+                  if isinstance(n, ast.Import):
+                      for a in n.names:
+                          imports[a.asname or a.name.split(".")[0]] = n.lineno
+                  elif isinstance(n, ast.ImportFrom) and n.module != "__future__":
+                      for a in n.names:
+                          if a.name != "*":
+                              imports[a.asname or a.name] = n.lineno
+              used = {n.id for n in ast.walk(tree) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)}
+              for n in tree.body:
+                  if isinstance(n, ast.Assign):
+                      for t in n.targets:
+                          if isinstance(t, ast.Name) and t.id == "__all__" and isinstance(n.value, (ast.List, ast.Tuple)):
+                              for el in n.value.elts:
+                                  if isinstance(el, ast.Constant) and isinstance(el.value, str):
+                                      used.add(el.value)
+              unused = [(k, ln) for k, ln in imports.items() if k not in used]
+              if unused:
+                  bad[p.name] = unused
+          assert not bad, f"Unused imports detected: {bad}"
+          print("Zero unused imports.")
+
+      - name: Run offline unit tests
+        run: python -m unittest discover -s tests -v

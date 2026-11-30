@@ -9,7 +9,6 @@ import re
 import shutil
 import struct
 import subprocess
-import sys
 import tempfile
 import threading
 from pathlib import Path
@@ -17,7 +16,7 @@ from typing import Sequence
 
 from . import cdn_downloader
 from . import config as cfg
-from .containers import extract_bnk_wems, parse_akpk, parse_bnk
+from .containers import extract_bnk_wems, parse_akpk
 from .indexer import (
     _emit,
     _retarget_cab_map_base,
@@ -32,15 +31,44 @@ from .indexer import (
     load_oz_media_index,
     load_shader_blocks,
     load_stage_index,
-    load_stage_texture_blocks,
     load_stage_texture_blocks_for_dir,
     load_wwise_mapper,
     resolve_material_textures,
     sync_ondemand_blks_index,
 )
 
+_ACTIVE_PROCS_LOCK = threading.Lock()
+_ACTIVE_PROCS: set[subprocess.Popen] = set()
+_EXPORT_CANCEL = threading.Event()
+
+
+def reset_export_cancel() -> None:
+    """Clear any previous cooperative export cancellation signal."""
+    _EXPORT_CANCEL.clear()
+
+
+def is_export_cancelled() -> bool:
+    """Return True if an active GUI/batch export has been cancelled."""
+    return _EXPORT_CANCEL.is_set()
+
+
+def cancel_active_exports() -> None:
+    """Signal cooperative cancellation and terminate active exporter subprocesses."""
+    _EXPORT_CANCEL.set()
+    with _ACTIVE_PROCS_LOCK:
+        procs = list(_ACTIVE_PROCS)
+    for proc in procs:
+        try:
+            if proc.poll() is None:
+                proc.terminate()
+        except Exception:
+            pass
+
 
 def run_streaming_cmd(cmd: list[str], cwd: Path | None = None, env: dict | None = None, log_cb=None) -> int:
+    if _EXPORT_CANCEL.is_set():
+        _emit(log_cb, "[Cancelled] Export stopped before running command.")
+        return 130
     _emit(log_cb, f"$ {' '.join(cmd)}")
     proc = subprocess.Popen(
         cmd,
@@ -54,10 +82,26 @@ def run_streaming_cmd(cmd: list[str], cwd: Path | None = None, env: dict | None 
         bufsize=1,
         **cfg.subprocess_no_window_kwargs(),
     )
-    assert proc.stdout is not None
-    for line in proc.stdout:
-        _emit(log_cb, line.rstrip("\n"))
-    return proc.wait()
+    with _ACTIVE_PROCS_LOCK:
+        _ACTIVE_PROCS.add(proc)
+    try:
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            _emit(log_cb, line.rstrip("\n"))
+            if _EXPORT_CANCEL.is_set():
+                if proc.poll() is None:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=3)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                _emit(log_cb, "[Cancelled] Subprocess terminated by user.")
+                return 130
+        rc = proc.wait()
+        return 130 if _EXPORT_CANCEL.is_set() else rc
+    finally:
+        with _ACTIVE_PROCS_LOCK:
+            _ACTIVE_PROCS.discard(proc)
 
 
 def export_blk_asset_types(
@@ -616,1214 +660,6 @@ def _merge_glbs(chunk_paths: list[Path], out_path: Path, log_cb=None) -> int:
     return 0
 
 
-_BLENDER_CONVERT_SCRIPT = r'''
-import bpy, os, json as _json, re as _re, zlib as _zlib
-from pathlib import Path as _Path
-from mathutils import Matrix as _Mat, Vector as _Vec, Quaternion as _Quat
-
-bpy.ops.wm.read_factory_settings(use_empty=True)
-sc = bpy.context.scene
-sc.render.threads_mode = 'AUTO'
-try:
-    _cp = bpy.context.preferences.addons['cycles'].preferences
-    for _bt in ('OPTIX', 'CUDA', 'HIP', 'ONEAPI'):
-        try:
-            _cp.compute_device_type = _bt
-            _cp.get_devices()
-            if any(d.type != 'CPU' for d in _cp.devices):
-                for _d in _cp.devices:
-                    _d.use = (_d.type != 'CPU')
-                break
-        except Exception:
-            pass
-except Exception:
-    pass
-
-hold = bpy.data.collections.new('Hold')
-hold.use_fake_user = True
-_canonical_img_names = {}
-
-def _img_key(img):
-    fp = getattr(img, 'filepath', '') or ''
-    if fp:
-        try:
-            ap = bpy.path.abspath(fp)
-            if os.path.isfile(ap):
-                return 'file:' + os.path.basename(ap).lower() + ':' + str(os.path.getsize(ap))
-        except Exception:
-            pass
-    nm = os.path.splitext(os.path.basename(fp or img.name))[0].lower()
-    nm = _re.sub(r'(?:\.[0-9]+|\s*\([0-9]+\))$', '', nm)
-    return 'stem:' + nm
-
-def _mat_nodes_ok(m):
-    if m is None or not m.node_tree:
-        return False
-    return bpy.app.version >= (5, 0, 0) or bool(getattr(m, 'use_nodes', False))
-
-def _dedup_imgs():
-    remap = {}
-    for img in list(bpy.data.images):
-        if img.name in ('Render Result', 'Viewer Node'):
-            continue
-        k = _img_key(img)
-        cname = _canonical_img_names.get(k)
-        canon = bpy.data.images.get(cname) if cname else None
-        if canon is None:
-            _canonical_img_names[k] = img.name
-        elif canon != img:
-            remap[img] = canon
-    if remap:
-        for mat in bpy.data.materials:
-            if not _mat_nodes_ok(mat):
-                continue
-            for nd in mat.node_tree.nodes:
-                if nd.type == 'TEX_IMAGE' and nd.image in remap:
-                    nd.image = remap[nd.image]
-        for dup in remap:
-            try:
-                bpy.data.images.remove(dup, do_unlink=True)
-            except Exception:
-                pass
-
-def _stash():
-    for o in list(sc.collection.objects):
-        sc.collection.objects.unlink(o)
-        hold.objects.link(o)
-    for c in list(sc.collection.children):
-        sc.collection.children.unlink(c)
-        hold.children.link(c)
-
-def _fbx_import_call(fp, global_scale=None, auto_orient=False):
-    kw = {'filepath': fp}
-    if global_scale is not None:
-        kw['global_scale'] = float(global_scale)
-    try:
-        rna = bpy.ops.import_scene.fbx.get_rna_type().properties
-        if 'ignore_leaf_bones' in rna:
-            kw['ignore_leaf_bones'] = False
-        if auto_orient:
-            if 'automatic_bone_orientation' in rna:
-                kw['automatic_bone_orientation'] = True
-            elif 'use_automatic_bone_orientation' in rna:
-                kw['use_automatic_bone_orientation'] = True
-    except Exception:
-        pass
-    bpy.ops.import_scene.fbx(**kw)
-
-fbxs = _CFG['fbxs']
-objs = _CFG['objs']
-_char_dir = _CFG['char_dir']
-_char_name = _CFG['char_name']
-_out_glb = _CFG['out_glb']
-_save_blend = _CFG['save_blend']
-_anim_dir = _CFG['anim_dir']
-_is_char_dir = bool(_CFG['is_char'])
-_mat_to_tex = _CFG['mat_to_tex']
-_allow_fuzzy_base = bool(_CFG['allow_fuzzy'])
-_max_anims = int(_CFG.get('max_anims', 32))
-
-_obj_import_rank = {}
-def _import_fbx(fp, rank=0):
-    before = set(bpy.data.objects)
-    _fbx_import_call(fp, auto_orient=False)
-    new = [o for o in bpy.data.objects if o not in before]
-    if _is_char_dir:
-        arms = [o for o in new if o.type == 'ARMATURE']
-        if arms:
-            ascale = min((max(abs(float(v)) for v in o.matrix_world.to_scale()) for o in arms), default=1.0)
-            if 0.0 < ascale < 0.1:
-                for o in new:
-                    bpy.data.objects.remove(o, do_unlink=True)
-                _fbx_import_call(fp, global_scale=1.0 / ascale, auto_orient=False)
-                new = [o for o in bpy.data.objects if o not in before]
-                print(f'Normalized FBX scale {ascale:.4f} -> 1.0: {fp}', flush=True)
-    for o in new:
-        _obj_import_rank[o.as_pointer()] = rank
-
-for idx, fp in enumerate(fbxs, 1):
-    try:
-        _import_fbx(fp, idx)
-        _stash()
-    except Exception as _e:
-        print(f'SKIP FBX {fp}: {_e}', flush=True)
-    if idx % 50 == 0:
-        _dedup_imgs()
-    if idx % 250 == 0:
-        print(f'Imported FBX {idx}/{len(fbxs)} (unique images={len(bpy.data.images)})', flush=True)
-
-_imported_objs = False
-_need_objs = objs and (
-    not any(o.type == 'MESH' for o in bpy.data.objects)
-    or (_is_char_dir and not any(k in o.name.lower() for o in bpy.data.objects if o.type == 'MESH' for k in ('body', 'face', 'hair')))
-)
-if _need_objs:
-    _imported_objs = True
-    if _is_char_dir:
-        _sep = [p for p in objs if os.path.basename(p).lower().startswith('separatemesh_')]
-        if _sep:
-            _sep_low = ' '.join(os.path.basename(p).lower() for p in _sep)
-            objs = [p for p in objs if p in _sep or os.path.splitext(os.path.basename(p))[0].lower() not in _sep_low]
-    for idx, fp in enumerate(objs, 1):
-        if _is_char_dir or os.path.basename(fp).lower().startswith('separatemesh_'):
-            bpy.ops.wm.obj_import(filepath=fp, forward_axis='Y', up_axis='Z')
-        else:
-            bpy.ops.wm.obj_import(filepath=fp)
-        _stash()
-        if idx % 250 == 0:
-            print(f'Imported OBJ {idx}/{len(objs)}', flush=True)
-
-sc.collection.children.link(hold)
-_dedup_imgs()
-
-if any(o.type == 'ARMATURE' for o in bpy.data.objects) and (_anim_dir or _save_blend):
-    _is_char_dir = True
-
-def _mat_has_img(m):
-    if not _mat_nodes_ok(m):
-        return False
-    return any(n.type == 'TEX_IMAGE' and getattr(n, 'image', None) is not None for n in m.node_tree.nodes)
-
-def _is_greybox_mat(m):
-    if m is None:
-        return False
-    ml = m.name.lower()
-    if 'shadowproxy' in ml:
-        return True
-    if (ml == 'lit' or ml.startswith('lit.') or ml == 'unlit' or ml.startswith('unlit.') or 'mihoyo_unlit_unlit' in ml) and not _mat_has_img(m):
-        return True
-    return False
-
-def _is_proxy_obj(obj):
-    cur = obj
-    while cur is not None:
-        nl = cur.name.lower()
-        if _re.search(r'(?:_col(?:$|_|lider)|_proxy(?:$|_|\s|\.|[0-9])|_hairshadow(?:$|_|\s|\.|[0-9])|^volumetricfog|^scenepropcollider_|^blockout_|^stage_.*_ld$|^sm_merged_bp_|^napmesh,)', nl):
-            return True
-        cur = cur.parent
-    if obj.type == 'MESH' and obj.data and obj.data.materials:
-        non_none = [m for m in obj.data.materials if m is not None]
-        if non_none and all(_is_greybox_mat(m) for m in non_none):
-            return True
-    return False
-
-_mesh_objs = [o for o in bpy.data.objects if o.type == 'MESH' and o.data]
-_non_proxy = [o for o in _mesh_objs if not _is_proxy_obj(o)]
-if _non_proxy:
-    for o in _mesh_objs:
-        if o not in _non_proxy:
-            bpy.data.objects.remove(o, do_unlink=True)
-
-if _is_char_dir and _non_proxy:
-    _has_full_hair = any(
-        _re.search(r'(?:^|_)hair(?:\.[0-9]+)?$', o.name.lower())
-        for o in _non_proxy
-    )
-    if _has_full_hair:
-        for o in list(_non_proxy):
-            if '_parthair' in o.name.lower():
-                bpy.data.objects.remove(o, do_unlink=True)
-                _non_proxy.remove(o)
-
-if not _is_char_dir and _non_proxy:
-    _seen_geo = set()
-    _dup_removed = 0
-    bpy.context.view_layer.update()
-    for o in sorted(_non_proxy, key=lambda _o: _obj_import_rank.get(_o.as_pointer(), 999999)):
-        if not o.data or len(o.data.vertices) == 0:
-            continue
-        _bm = _re.sub(r'(?:\.[0-9]+|\s*\([0-9]+\))$', '', o.data.name.lower()).strip()
-        _mw = o.matrix_world
-        _pts = [_mw @ _Vec(c) for c in o.bound_box]
-        _gkey = (
-            _bm, len(o.data.vertices), len(o.data.polygons),
-            round(min(p.x for p in _pts), 4), round(min(p.y for p in _pts), 4), round(min(p.z for p in _pts), 4),
-            round(max(p.x for p in _pts), 4), round(max(p.y for p in _pts), 4), round(max(p.z for p in _pts), 4),
-        )
-        if _gkey in _seen_geo:
-            bpy.data.objects.remove(o, do_unlink=True)
-            _dup_removed += 1
-        else:
-            _seen_geo.add(_gkey)
-    if _dup_removed:
-        print(f'Deduplicated {_dup_removed} exact co-planar duplicate mesh(es)', flush=True)
-
-# Rig & Armature Unification for pre-rigged animation use
-_master_arm = None
-if _is_char_dir:
-    _helper_re = _re.compile(
-        r'(?:hitcollider|wallcollider|camerabasepoint|hudpoint|faceshadowpoint|hairshadow|fx_root|_lod[0-9]+|foretwist old|normal_03_origin|set_tail_end|branch_04_center|^ctr_[a-z]_|^root$)'
-    )
-    for _eo in list(bpy.data.objects):
-        if _eo.type == 'EMPTY' and not _eo.children and _helper_re.search(_eo.name.lower()):
-            bpy.data.objects.remove(_eo, do_unlink=True)
-
-    _arms = [o for o in bpy.data.objects if o.type == 'ARMATURE' and o.data]
-    if _arms:
-        def _arm_score(_a):
-            _bips = sum(1 for _b in _a.data.bones if 'bip' in _b.name.lower() and not _re.search(r'\.[0-9]+$', _b.name))
-            return (_bips, len(_a.data.bones), -len(_a.name))
-        _master_arm = max(_arms, key=_arm_score)
-
-        # Strip .001 / .002 suffixes on master armature where base name is free
-        for _b in list(_master_arm.data.bones):
-            _bn_clean = _re.sub(r'\.[0-9]+$', '', _b.name)
-            if _bn_clean != _b.name and _bn_clean not in _master_arm.data.bones:
-                _b.name = _bn_clean
-
-        # Merge missing bones from secondary armatures into master armature
-        _sec_arms = [a for a in _arms if a != _master_arm]
-        if _sec_arms:
-            _bpy_active = bpy.context.view_layer.objects
-            _bpy_active.active = _master_arm
-            bpy.ops.object.mode_set(mode='EDIT')
-            _ebones = _master_arm.data.edit_bones
-            _inv_mw = _master_arm.matrix_world.inverted()
-            for _sa in _sec_arms:
-                _to_master = _inv_mw @ _sa.matrix_world
-                _pending = []
-                for _sb in _sa.data.bones:
-                    _clean = _re.sub(r'\.[0-9]+$', '', _sb.name)
-                    if _clean not in _ebones:
-                        _eb = _ebones.new(_clean)
-                        _eb.head = _to_master @ _sb.head_local
-                        _eb.tail = _to_master @ _sb.tail_local
-                        if (_eb.tail - _eb.head).length < 1e-5:
-                            _eb.tail = _eb.head + _Vec((0.0, 0.01, 0.0))
-                        _eb.matrix = _to_master @ _sb.matrix_local
-                        _p_clean = _re.sub(r'\.[0-9]+$', '', _sb.parent.name) if _sb.parent else None
-                        _pending.append((_eb.name, _p_clean))
-                for _bname, _pname in _pending:
-                    if _pname and _pname in _ebones:
-                        _ebones[_bname].parent = _ebones[_pname]
-            bpy.ops.object.mode_set(mode='OBJECT')
-
-        # Rebind every mesh to _master_arm and clean .001 vertex groups
-        _master_bone_names = set(_master_arm.data.bones.keys())
-        _char_meshes = [o for o in bpy.data.objects if o.type == 'MESH' and o.data]
-        for _mo in _char_meshes:
-            _mw = _mo.matrix_world.copy()
-            if _mo.parent != _master_arm:
-                _mo.parent = _master_arm
-                _mo.matrix_world = _mw
-            # Clean duplicate .001 vertex group suffixes and merge weights
-            _vgs = list(_mo.vertex_groups)
-            for _vg in _vgs:
-                _base = _re.sub(r'\.[0-9]+$', '', _vg.name)
-                if _base != _vg.name and _base in _master_bone_names:
-                    _dst_vg = _mo.vertex_groups.get(_base)
-                    if _dst_vg is None:
-                        _vg.name = _base
-                    elif _dst_vg != _vg:
-                        for _v in _mo.data.vertices:
-                            for _g in _v.groups:
-                                if _g.group == _vg.index:
-                                    _dst_vg.add([_v.index], _g.weight, 'ADD')
-                        _mo.vertex_groups.remove(_vg)
-            # Ensure no vertices in rigged meshes are completely unweighted (avoids Blender glTF 'neutral_bone')
-            if len(_mo.vertex_groups) > 0 and len(_mo.data.vertices) > 0:
-                _valid_vg_map = {_vg.index: _vg for _vg in _mo.vertex_groups if _vg.name in _master_bone_names}
-                _vg_totals = {}
-                _unweighted = []
-                for _v in _mo.data.vertices:
-                    _wsum = 0.0
-                    for _g in _v.groups:
-                        if _g.group in _valid_vg_map and _g.weight > 0.0:
-                            _wsum += _g.weight
-                            _vg_totals[_g.group] = _vg_totals.get(_g.group, 0.0) + _g.weight
-                    if _wsum < 1e-4:
-                        _unweighted.append(_v.index)
-                if _unweighted:
-                    _ml = _mo.name.lower()
-                    _fbone = None
-                    if any(k in _ml for k in ('face', 'head', 'hair', 'eye', 'teeth', 'mouth', 'brow', 'lash')):
-                        _fbone = next((_bn for _bn in ('Bip001 Head', 'Bip002 Head', 'Head') if _bn in _master_bone_names), None)
-                    if not _fbone and _vg_totals:
-                        _fbone = _valid_vg_map[max(_vg_totals, key=_vg_totals.get)].name
-                    if not _fbone:
-                        _fbone = next((_bn for _bn in ('Bip001 Pelvis', 'Bip001 Spine2', 'Bip001') if _bn in _master_bone_names), None)
-                    if not _fbone and _master_arm.data.bones:
-                        _fbone = _master_arm.data.bones[0].name
-                    if _fbone:
-                        _fvg = _mo.vertex_groups.get(_fbone) or _mo.vertex_groups.new(name=_fbone)
-                        _fvg.add(_unweighted, 1.0, 'REPLACE')
-                        print(f'Bound {len(_unweighted)} unweighted vertices on {_mo.name} -> {_fbone}', flush=True)
-            # Deduplicate / retarget ARMATURE modifiers to _master_arm
-            _kept_mod = None
-            for _mod in list(_mo.modifiers):
-                if _mod.type == 'ARMATURE':
-                    if _kept_mod is None:
-                        _mod.object = _master_arm
-                        _kept_mod = _mod
-                    else:
-                        _mo.modifiers.remove(_mod)
-            if _kept_mod is None and len(_mo.vertex_groups) > 0:
-                _mod = _mo.modifiers.new(name='Armature', type='ARMATURE')
-                _mod.object = _master_arm
-
-        # Auto-bind unrigged fallback meshes (e.g. SeparateMesh OBJ or unskinned weapon)
-        _donor_meshes = [o for o in _char_meshes if len(o.vertex_groups) >= 8]
-        _donor_mesh = max(_donor_meshes, key=lambda o: len(o.data.vertices), default=None)
-        for _mo in _char_meshes:
-            if len(_mo.vertex_groups) > 0 or len(_mo.data.vertices) == 0:
-                continue
-            _nl = _mo.name.lower()
-            _bound = False
-            if any(k in _nl for k in ('weapon', 'sword', 'blade', 'gun', 'hammer', 'staff', 'bow')):
-                _wbone = next((_bn for _bn in ('Weapon_R', 'Weapon_L', 'Bip001 Prop1', 'Bip001 R Hand', 'Bip001 L Hand') if _bn in _master_bone_names), None)
-                if _wbone:
-                    _vg = _mo.vertex_groups.new(name=_wbone)
-                    _vg.add(list(range(len(_mo.data.vertices))), 1.0, 'REPLACE')
-                    _bound = True
-            if not _bound and _donor_mesh is not None and _donor_mesh != _mo:
-                try:
-                    for _o in bpy.data.objects:
-                        _o.select_set(False)
-                    _donor_mesh.select_set(True)
-                    _mo.select_set(True)
-                    bpy.context.view_layer.objects.active = _mo
-                    bpy.ops.object.data_transfer(
-                        use_reverse_transfer=False,
-                        data_type='VGROUP_WEIGHTS',
-                        layers_select_src='ALL',
-                        layers_select_dst='NAME',
-                        vert_mapping='POLYINTERP_NEAREST',
-                    )
-                    _bound = len(_mo.vertex_groups) > 0
-                except Exception:
-                    pass
-            if not _bound:
-                _fbone = next((_bn for _bn in ('Bip001 Head', 'Bip001 Spine2', 'Bip001 Pelvis', 'Bip001') if _bn in _master_bone_names), None)
-                if not _fbone and _master_arm.data.bones:
-                    _fbone = _master_arm.data.bones[0].name
-                if _fbone:
-                    _vg = _mo.vertex_groups.new(name=_fbone)
-                    _vg.add(list(range(len(_mo.data.vertices))), 1.0, 'REPLACE')
-            if len(_mo.vertex_groups) > 0 and not any(_m.type == 'ARMATURE' for _m in _mo.modifiers):
-                _mod = _mo.modifiers.new(name='Armature', type='ARMATURE')
-                _mod.object = _master_arm
-
-        for _sa in _sec_arms:
-            try:
-                bpy.data.objects.remove(_sa, do_unlink=True)
-            except Exception:
-                pass
-
-        try:
-            _master_arm.name = _char_name or 'Armature'
-            if _master_arm.data:
-                _master_arm.data.name = f'{_char_name}_Rig' if _char_name else 'Rig'
-            _master_arm.show_in_front = True
-            _master_arm.data.display_type = 'OCTAHEDRAL'
-        except Exception:
-            pass
-        print(f'Unified rig on {_master_arm.name}: {len(_master_arm.data.bones)} bones, {len(_char_meshes)} bound meshes', flush=True)
-
-def _has_base_tex(mat):
-    if not _mat_nodes_ok(mat):
-        return False
-    for nd in mat.node_tree.nodes:
-        if nd.type == 'TEX_IMAGE' and nd.image is not None:
-            for lk in nd.outputs[0].links:
-                if lk.to_socket.name == 'Base Color':
-                    return True
-    return False
-
-def _img_alpha_stats(img):
-    if img is None or img.depth not in (32, 64, 128) or not img.has_data:
-        return (1.0, 1.0)
-    try:
-        px = img.pixels
-        n = len(px)
-        step = max(4, (n // 4096) * 4)
-        vals = [px[i] for i in range(3, n, step)]
-        if vals:
-            return (min(vals), sum(vals) / len(vals))
-    except Exception:
-        pass
-    return (1.0, 1.0)
-
-def _img_has_alpha(img):
-    min_a, _mean_a = _img_alpha_stats(img)
-    return min_a < 0.98
-
-# Scan PNGs and Material JSONs across both _char_dir and its parent for diffuse & normal maps
-_png_roots = [_char_dir]
-if os.path.isdir(os.path.join(os.path.dirname(_char_dir), 'Texture2D')):
-    _png_roots.append(os.path.dirname(_char_dir))
-_all_pngs = []
-_all_mat_jsons = []
-for _pr in _png_roots:
-    for _p in sorted(_Path(_pr).rglob('*.png')):
-        _all_pngs.append(str(_p))
-    for _mp in sorted(_Path(_pr).rglob('*.json')):
-        if _mp.parent.name in ('Material', 'Materials') or _mp.stem.startswith('MAT_'):
-            _all_mat_jsons.append(_mp)
-
-_png_by_stem = {}
-for _p in _all_pngs:
-    _st = os.path.splitext(os.path.basename(_p))[0].lower()
-    _prev = _png_by_stem.get(_st)
-    if _prev is None or os.path.getsize(_p) > os.path.getsize(_prev):
-        _png_by_stem[_st] = _p
-
-_mat_diff_json = dict(_mat_to_tex)
-_mat_norm_json = {}
-_mat_meta_json = {}
-_DIFF_SLOTS = ('_MainTex', '_BaseMap', '_BaseColorMap', '_Diffuse', '_Albedo', '_MainTex0', '_BaseColor', '_ColorMap')
-_NORM_SLOTS = ('_LightTex', '_BumpMap', '_NormalMap', '_NormalTex', '_Normal')
-for _mp in _all_mat_jsons:
-    try:
-        _md = _json.loads(_mp.read_text(encoding='utf-8', errors='ignore'))
-    except Exception:
-        continue
-    _sp = _md.get('m_SavedProperties') or {}
-    _tenv = _sp.get('m_TexEnvs') or {}
-    _fl = _sp.get('m_Floats') or {}
-    _sh = str(((_md.get('m_Shader') or {}).get('Name')) or '').lower()
-    _mkeys = [_mp.stem.lower()]
-    if _md.get('m_Name'):
-        _mkeys.append(str(_md['m_Name']).lower())
-    if isinstance(_fl, dict):
-        _raw_clip = float(_fl.get('_AlphaClip', 0.0)) >= 0.5
-        _cutoff = float(_fl.get('_Cutoff', 0.5))
-        _raw_blend = float(_fl.get('_Blend', 0.0)) >= 0.5
-        _is_trans_sh = 'transparent' in _sh
-        if _is_trans_sh and _raw_clip and _cutoff >= 0.95:
-            _raw_clip = False
-            _is_blend = True
-        else:
-            _is_blend = _raw_blend or _is_trans_sh or ('water' in _sh)
-        _meta_rec = {
-            'shader': _sh,
-            'alpha_clip': _raw_clip,
-            'cutoff': _cutoff,
-            'blend': _is_blend,
-            'double_sided': float(_fl.get('_Cull', 2.0)) < 0.5,
-        }
-        for _mk in _mkeys:
-            _mat_meta_json.setdefault(_mk, _meta_rec)
-    if not isinstance(_tenv, dict):
-        continue
-    for _sl in _DIFF_SLOTS:
-        _tv = _tenv.get(_sl)
-        if isinstance(_tv, dict):
-            _mt = _tv.get('m_Texture') or {}
-            _tn = (_mt.get('Name') or '').strip().lower()
-            if _tn and not _mt.get('IsNull', False):
-                for _mk in _mkeys:
-                    _mat_diff_json.setdefault(_mk, _tn)
-                break
-    for _sl in _NORM_SLOTS:
-        _tv = _tenv.get(_sl)
-        if isinstance(_tv, dict):
-            _mt = _tv.get('m_Texture') or {}
-            _tn = (_mt.get('Name') or '').strip().lower()
-            if _tn and not _mt.get('IsNull', False):
-                if _sl == '_LightTex' and (
-                    any(k in _tn for k in ('lightmap', 'ramp', 'sdf', 'shadow'))
-                    or not _tn.endswith(('_n', '_norm', '_normal', '_bump'))
-                ):
-                    continue
-                for _mk in _mkeys:
-                    _mat_norm_json.setdefault(_mk, _tn)
-                break
-
-_allow_fuzzy = _allow_fuzzy_base or _imported_objs
-if _allow_fuzzy and _png_by_stem:
-    diffuse_pngs = [
-        (_st, _p) for _st, _p in _png_by_stem.items()
-        if not _st.endswith(('_n', '_m', '_a', '_e', '_h', '_b', '_ao', '_occ', '_rough', '_metal', '_spec', '_ramp', '_lightmap', '_lm', '_norm', '_normal', '_bump', '_mask', '_sdf', '_data', '_rm'))
-    ]
-    _img_cache = {}
-    _mat_cache = {}
-    def _pick_tex(name):
-        raw_nl = _re.sub(r'\.[0-9]+$', '', name.lower())
-        nl = _re.sub(r'\s*\[[^\]]+\]$', '', raw_nl)
-        nl = _re.sub(r'\s*\([0-9]+\)$', '', nl).strip()
-        nl = _re.sub(r'^separatemesh_.*?_model_', '', nl)
-        nl = _re.sub(r'^separatemesh_avatar_[^_]+_[^_]+_[^_]+_', '', nl)
-        nl = _re.sub(r'_(?:lod[0-9]+|model)$', '', nl)
-        m_body = _re.search(r'_body_([0-9]+)(?:_[0-9]+)?$', nl)
-        m_num = _re.search(r'_([0-9]+)$', nl)
-        num_suf = m_body.group(1) if m_body else (m_num.group(1) if m_num else None)
-        nl_base = _re.sub(r'_[0-9]+$', '', nl)
-        mat_cands = [raw_nl, nl, 'mat_' + nl, nl_base, 'mat_' + nl_base]
-        if m_body:
-            m_bprefix = _re.search(r'^(.+_body_[0-9]+)_[0-9]+$', nl)
-            if m_bprefix:
-                bp = m_bprefix.group(1)
-                mat_cands.extend([bp, 'mat_' + bp])
-        for _ck in mat_cands:
-            _exact = _mat_diff_json.get(_ck)
-            if _exact and _exact in _png_by_stem:
-                return _png_by_stem[_exact]
-        toks = [t for t in nl_base.split('_') if t]
-        best_p, best_s = None, 0
-        for st, fp in diffuse_pngs:
-            if any(k in st for k in ('decal', 'floodlight', '_eff')) and not any(k in nl for k in ('decal', 'floodlight', 'eff', 'light')):
-                continue
-            sc_val = 0
-            map_bonus = (40 if (num_suf and f'_map{num_suf}' in st) else 0)
-            if st == nl + '_d' or st == nl_base + '_d' or st == nl:
-                sc_val = 1000
-            elif len(nl) >= 6 and st.startswith(nl + '_'):
-                sc_val = 800 + (20 if st.endswith('_d') else 0) + map_bonus
-            elif len(nl_base) >= 6 and st.startswith(nl_base + '_'):
-                sc_val = 500 + (20 if st.endswith('_d') else 0) + map_bonus
-            elif len(toks) >= 3:
-                for k in range(len(toks), 2, -1):
-                    pref = '_'.join(toks[:k])
-                    if st.startswith(pref + '_'):
-                        sc_val = 100 + k * 10 + (10 if st.endswith('_d') else 0) + map_bonus
-                        break
-            if sc_val > best_s:
-                best_s, best_p = sc_val, fp
-        return best_p
-
-    def _make_mat(fp, obj_name=''):
-        nl = (os.path.basename(fp) + ' ' + obj_name).lower()
-        is_sky = bool(_re.search(r'(?:^|[_\s.])(skybox|skydome|sky_?dome|sky_?sphere|sky_?plane|sky|cloud|dome|backdrop)(?:$|[_\s.0-9])', nl))
-        is_cutout = any(t in nl for t in ('hair', 'lash', 'leaf', 'tree', 'plant', 'bush', 'grass', 'foliage', 'shadow'))
-        key = (fp, is_sky, is_cutout)
-        if key in _mat_cache:
-            return _mat_cache[key]
-        img = _img_cache.get(fp)
-        if img is None:
-            img = bpy.data.images.load(fp, check_existing=True)
-            _img_cache[fp] = img
-        mat = bpy.data.materials.new(name=os.path.splitext(os.path.basename(fp))[0])
-        mat.diffuse_color = (1.0, 1.0, 1.0, 1.0)
-        if bpy.app.version < (5, 0, 0) and hasattr(mat, 'use_nodes'):
-            mat.use_nodes = True
-        nt = mat.node_tree
-        bsdf = next((n for n in nt.nodes if n.type == 'BSDF_PRINCIPLED'), None) or nt.nodes.new('ShaderNodeBsdfPrincipled')
-        tex = nt.nodes.new('ShaderNodeTexImage')
-        tex.image = img
-        nt.links.new(tex.outputs['Color'], bsdf.inputs['Base Color'])
-        _obj_clean = _re.sub(r'\.[0-9]+$', '', obj_name.lower())
-        _gm = _mat_meta_json.get(_obj_clean) or _mat_meta_json.get('mat_' + _obj_clean)
-        _min_a, _mean_a = _img_alpha_stats(img)
-        if _gm is not None:
-            if _gm['alpha_clip'] and _min_a < 0.98:
-                nt.links.new(tex.outputs['Alpha'], bsdf.inputs['Alpha'])
-                if hasattr(mat, 'blend_method'):
-                    mat.blend_method = 'CLIP'
-                if hasattr(mat, 'alpha_threshold'):
-                    mat.alpha_threshold = _gm['cutoff']
-            elif _gm['blend'] and _min_a < 0.98:
-                nt.links.new(tex.outputs['Alpha'], bsdf.inputs['Alpha'])
-                if hasattr(mat, 'blend_method'):
-                    mat.blend_method = 'BLEND'
-            if _gm['double_sided']:
-                mat.use_backface_culling = False
-        else:
-            is_trans_hint = is_sky or any(t in nl for t in ('decal', 'glass', 'eff', 'fx', 'floodlight'))
-            has_real_cutout = is_cutout and (_min_a < 0.25 and _mean_a < 0.96)
-            if (is_trans_hint and _min_a < 0.98) or has_real_cutout:
-                nt.links.new(tex.outputs['Alpha'], bsdf.inputs['Alpha'])
-                if hasattr(mat, 'blend_method'):
-                    mat.blend_method = 'CLIP' if (has_real_cutout or 'decal' in nl) else 'BLEND'
-                if hasattr(mat, 'alpha_threshold'):
-                    mat.alpha_threshold = 0.45
-        if is_sky or is_cutout:
-            mat.use_backface_culling = False
-        _mat_cache[key] = mat
-        return mat
-
-    if diffuse_pngs:
-        for o in bpy.data.objects:
-            if o.type != 'MESH' or not o.data:
-                continue
-            if o.data.materials:
-                for _si in range(len(o.data.materials)):
-                    _om = o.data.materials[_si]
-                    if _has_base_tex(_om):
-                        continue
-                    _mn = _om.name if _om else ''
-                    _pn = o.parent.name if o.parent else ''
-                    _fp = (_pick_tex(_mn) if _mn else None) or _pick_tex(o.name) or _pick_tex(o.data.name) or (_pick_tex(_pn) if _pn else None)
-                    if _fp:
-                        o.data.materials[_si] = _make_mat(_fp, o.name)
-            else:
-                _pn = o.parent.name if o.parent else ''
-                _fp = _pick_tex(o.name) or _pick_tex(o.data.name) or (_pick_tex(_pn) if _pn else None)
-                if _fp:
-                    o.data.materials.append(_make_mat(_fp, o.name))
-
-_dedup_imgs()
-
-# Material polish + Normal Map (_LightTex / *_N.png) wiring + duplicate Alpha removal
-_norm_img_cache = {}
-def _find_normal_png(mat_name, base_img):
-    ml_clean = _re.sub(r'\.[0-9]+$', '', mat_name.lower())
-    for _ck in (ml_clean, 'mat_' + ml_clean):
-        _nhit = _mat_norm_json.get(_ck)
-        if _nhit and _nhit in _png_by_stem:
-            return _png_by_stem[_nhit]
-    if base_img is not None:
-        bfp = getattr(base_img, 'filepath', '') or base_img.name
-        bst = os.path.splitext(os.path.basename(bfp))[0].lower()
-        bst = _re.sub(r'\.[0-9]+$', '', bst)
-        for _cand_st in (
-            (_re.sub(r'_(?:d|diff|diffuse|albedo)$', '_n', bst) if bst.endswith(('_d', '_diff', '_diffuse', '_albedo')) else bst + '_n'),
-            bst + '_normal',
-        ):
-            if _cand_st in _png_by_stem:
-                return _png_by_stem[_cand_st]
-    return None
-
-for mat in bpy.data.materials:
-    if not _mat_nodes_ok(mat):
-        continue
-    nt = mat.node_tree
-    bsdf = next((n for n in nt.nodes if n.type == 'BSDF_PRINCIPLED'), None)
-    ml = mat.name.lower()
-    _ml_clean = _re.sub(r'\.[0-9]+$', '', ml)
-    _gm = _mat_meta_json.get(_ml_clean) or _mat_meta_json.get('mat_' + _ml_clean)
-    is_cutout_m = any(t in ml for t in ('hair', 'lash', 'leaf', 'tree', 'plant', 'bush', 'grass', 'foliage'))
-    is_trans_m = any(t in ml for t in ('sky', 'decal', 'glass', 'fx', 'eff'))
-
-    # Clean Alpha links using Unity Material JSONs so ZZZ shader mask alpha channels stay OPAQUE
-    if bsdf and 'Alpha' in bsdf.inputs:
-        for _lk in list(bsdf.inputs['Alpha'].links):
-            _src_img = getattr(_lk.from_node, 'image', None)
-            _min_a, _mean_a = _img_alpha_stats(_src_img)
-            if not _is_char_dir:
-                nt.links.remove(_lk)
-            elif _gm is not None:
-                if _gm['alpha_clip'] and _min_a < 0.98:
-                    if hasattr(mat, 'blend_method'):
-                        mat.blend_method = 'CLIP'
-                    if hasattr(mat, 'alpha_threshold'):
-                        mat.alpha_threshold = _gm['cutoff']
-                elif _gm['blend'] and _min_a < 0.98:
-                    if hasattr(mat, 'blend_method'):
-                        mat.blend_method = 'BLEND'
-                else:
-                    nt.links.remove(_lk)
-            elif is_trans_m and _min_a < 0.98:
-                pass
-            elif is_cutout_m and _min_a < 0.25 and _mean_a < 0.96:
-                if hasattr(mat, 'blend_method'):
-                    mat.blend_method = 'CLIP'
-                if hasattr(mat, 'alpha_threshold'):
-                    mat.alpha_threshold = 0.45
-            else:
-                nt.links.remove(_lk)
-        if hasattr(mat, 'blend_method') and not bsdf.inputs['Alpha'].is_linked:
-            mat.blend_method = 'OPAQUE'
-    if _gm is not None and _gm['double_sided']:
-        mat.use_backface_culling = False
-
-    # Find linked Base Color image
-    base_img = None
-    if bsdf and 'Base Color' in bsdf.inputs and bsdf.inputs['Base Color'].is_linked:
-        _bn = bsdf.inputs['Base Color'].links[0].from_node
-        if _bn.type == 'TEX_IMAGE':
-            base_img = _bn.image
-
-    # Wire tangent Normal map on rigged characters/entities (or keep existing normal links)
-    if _is_char_dir and bsdf and 'Normal' in bsdf.inputs:
-        _nfp = _find_normal_png(mat.name, base_img)
-        if _nfp:
-            _nimg = _norm_img_cache.get(_nfp)
-            if _nimg is None:
-                _nimg = bpy.data.images.load(_nfp, check_existing=True)
-                try:
-                    _nimg.colorspace_settings.name = 'Non-Color'
-                except Exception:
-                    pass
-                _norm_img_cache[_nfp] = _nimg
-            _nm_node = next((n for n in nt.nodes if n.type == 'NORMAL_MAP'), None)
-            if _nm_node is None:
-                _nm_node = nt.nodes.new('ShaderNodeNormalMap')
-            if 'Strength' in _nm_node.inputs:
-                _nm_node.inputs['Strength'].default_value = 0.75
-            _ntex = next((n for n in nt.nodes if n.type == 'TEX_IMAGE' and n.image == _nimg), None)
-            if _ntex is None:
-                _ntex = nt.nodes.new('ShaderNodeTexImage')
-                _ntex.image = _nimg
-            nt.links.new(_ntex.outputs['Color'], _nm_node.inputs['Color'])
-            nt.links.new(_nm_node.outputs['Normal'], bsdf.inputs['Normal'])
-        else:
-            for _dnm in [n for n in nt.nodes if n.type == 'NORMAL_MAP']:
-                if 'Color' in _dnm.inputs and not _dnm.inputs['Color'].is_linked:
-                    nt.nodes.remove(_dnm)
-
-    # Remove unlinked orphan TEX_IMAGE nodes (keep connected Base Color / Alpha / Normal nodes)
-    for nd in list(nt.nodes):
-        if nd.type == 'TEX_IMAGE' and not any(out.is_linked for out in nd.outputs):
-            nt.nodes.remove(nd)
-
-    if bsdf:
-        _rough = (0.42 if any(t in ml for t in ('weapon', 'blade', 'metal', 'armor')) else 0.65) if _is_char_dir else 0.92
-        _spec = (0.50 if any(t in ml for t in ('weapon', 'blade', 'metal', 'armor')) else 0.35) if _is_char_dir else 0.05
-        if 'Roughness' in bsdf.inputs and not bsdf.inputs['Roughness'].is_linked:
-            bsdf.inputs['Roughness'].default_value = _rough
-        if 'Metallic' in bsdf.inputs and not bsdf.inputs['Metallic'].is_linked:
-            bsdf.inputs['Metallic'].default_value = 0.0
-        for _sp_k in ('Specular IOR Level', 'Specular'):
-            if _sp_k in bsdf.inputs and not bsdf.inputs[_sp_k].is_linked:
-                bsdf.inputs[_sp_k].default_value = _spec
-    if bsdf and 'Emission Color' in bsdf.inputs and not bsdf.inputs['Emission Color'].is_linked:
-        if 'Emission Strength' in bsdf.inputs:
-            bsdf.inputs['Emission Strength'].default_value = 0.0
-        bsdf.inputs['Emission Color'].default_value = (0.0, 0.0, 0.0, 1.0)
-    if bsdf and bsdf.inputs['Base Color'].is_linked:
-        dc = mat.diffuse_color
-        if any(abs(float(dc[k]) - 1.0) > 0.02 for k in range(3)):
-            src_sock = bsdf.inputs['Base Color'].links[0].from_socket
-            if src_sock.node.type != 'MIX':
-                mx = nt.nodes.new('ShaderNodeMix')
-                mx.data_type = 'RGBA'
-                mx.blend_type = 'MULTIPLY'
-                mx.inputs[0].default_value = 1.0
-                mx.inputs[7].default_value = (float(dc[0]), float(dc[1]), float(dc[2]), 1.0)
-                nt.links.new(src_sock, mx.inputs[6])
-                nt.links.new(mx.outputs[2], bsdf.inputs['Base Color'])
-    if any(t in ml for t in ('hair', 'lash', 'leaf', 'tree', 'plant', 'bush', 'grass', 'foliage', 'sky', 'decal')):
-        mat.use_backface_culling = False
-
-# Bake exported Unity .anim AnimationClips into Blender Actions & NLA Tracks
-_baked_actions = []
-if _is_char_dir and _master_arm is not None and _anim_dir and os.path.isdir(_anim_dir):
-    _anim_files = sorted(_Path(_anim_dir).rglob('*.anim'))
-    if _anim_files:
-        def _anim_prio(_p):
-            _nl = _p.stem.lower()
-            _rank = 5
-            if 'idle' in _nl or 'maincity' in _nl:
-                _rank = 0
-            elif any(k in _nl for k in ('stand', 'walk', 'run', 'sprint')):
-                _rank = 1
-            elif any(k in _nl for k in ('appear', 'win', 'select', 'switch')):
-                _rank = 2
-            elif any(k in _nl for k in ('attack', 'skill', 'special', 'ultimate')):
-                _rank = 3
-            try:
-                _big = 0 if _p.stat().st_size <= 5 * 1024 * 1024 else 1
-            except OSError:
-                _big = 0
-            return (_rank, _big, len(_nl), _nl)
-        _anim_files.sort(key=_anim_prio)
-        _anim_files = _anim_files[:max(1, _max_anims)]
-
-        try:
-            from bpy_extras import anim_utils as _anim_utils
-        except Exception:
-            _anim_utils = None
-        import math as _math
-
-        def _parse_anim_section(lines, start_idx, is_quat):
-            curves = {}
-            leaf_entries = []
-            leaf_counts = {}
-            i = start_idx + 1
-            n = len(lines)
-            base_indent = len(lines[start_idx]) - len(lines[start_idx].lstrip())
-            cur_t, cur_v, ct = [], [], None
-            while i < n:
-                ln = lines[i]
-                s = ln.strip()
-                if not s:
-                    i += 1
-                    continue
-                if (len(ln) - len(ln.lstrip())) <= base_indent and not s.startswith('-'):
-                    break
-                if s.startswith('- curve:'):
-                    cur_t, cur_v, ct = [], [], None
-                elif s.startswith('time:'):
-                    try:
-                        ct = float(s.split(':', 1)[1].strip())
-                    except ValueError:
-                        ct = None
-                elif s.startswith('value:') and ct is not None:
-                    _lb, _rb = s.find('{'), s.rfind('}')
-                    if _lb >= 0 and _rb > _lb:
-                        d = {}
-                        for _pt in s[_lb + 1:_rb].split(','):
-                            if ':' in _pt:
-                                _k, _v = _pt.split(':', 1)
-                                try:
-                                    d[_k.strip()] = float(_v.strip())
-                                except ValueError:
-                                    pass
-                        if d:
-                            cur_t.append(ct)
-                            if is_quat:
-                                cur_v.append((d.get('x', 0.0), d.get('y', 0.0), d.get('z', 0.0), d.get('w', 1.0)))
-                            else:
-                                cur_v.append((d.get('x', 0.0), d.get('y', 0.0), d.get('z', 0.0)))
-                    ct = None
-                elif s.startswith('path:'):
-                    rp = s.split(':', 1)[1].strip().strip("'\"")
-                    if cur_t:
-                        curves[rp] = (cur_t, cur_v)
-                        lf = rp.rsplit('/', 1)[-1]
-                        if lf:
-                            leaf_counts[lf] = leaf_counts.get(lf, 0) + 1
-                            leaf_entries.append((lf, cur_t, cur_v))
-                    cur_t, cur_v, ct = [], [], None
-                i += 1
-            for lf, ta, va in leaf_entries:
-                if leaf_counts.get(lf, 0) == 1 and lf not in curves:
-                    curves[lf] = (ta, va)
-            return curves, i
-
-        def _euler_deg_to_quat(vals):
-            out = []
-            for ex, ey, ez in vals:
-                rx = _math.radians(ex) * 0.5
-                ry = _math.radians(ey) * 0.5
-                rz = _math.radians(ez) * 0.5
-                cx, sx = _math.cos(rx), _math.sin(rx)
-                cy, sy = _math.cos(ry), _math.sin(ry)
-                cz, sz = _math.cos(rz), _math.sin(rz)
-                out.append((
-                    cy * sx * cz + sy * cx * sz,
-                    sy * cx * cz - cy * sx * sz,
-                    cy * cx * sz - sy * sx * cz,
-                    cy * cx * cz + sy * sx * sz,
-                ))
-            return out
-
-        def _load_unity_anim_fast(apath):
-            lines = apath.read_text(encoding='utf-8', errors='ignore').splitlines()
-            cname = apath.stem
-            rot_c, eul_c, pos_c = {}, {}, {}
-            i, n = 0, len(lines)
-            while i < n:
-                s = lines[i].strip()
-                if s.startswith('m_Name:') and cname == apath.stem:
-                    v = s.split(':', 1)[1].strip().strip("'\"")
-                    if v:
-                        cname = v
-                elif s.startswith('m_RotationCurves:'):
-                    c, i = _parse_anim_section(lines, i, True)
-                    rot_c.update(c)
-                    continue
-                elif s.startswith('m_EulerCurves:'):
-                    c, i = _parse_anim_section(lines, i, False)
-                    eul_c.update(c)
-                    continue
-                elif s.startswith('m_PositionCurves:'):
-                    c, i = _parse_anim_section(lines, i, False)
-                    pos_c.update(c)
-                    continue
-                i += 1
-            for k, (ta, ev) in eul_c.items():
-                if k not in rot_c and ev:
-                    rot_c[k] = (ta, _euler_deg_to_quat(ev))
-            return cname, rot_c, pos_c
-
-        # Build bone lookup table (names, paths, CRC32 hashes, and raw local rest transforms)
-        _arm_scale = sum(abs(float(v)) for v in _master_arm.matrix_world.to_scale()) / 3.0
-        _pos_scale = (1.0 / _arm_scale) if (0.005 < _arm_scale < 0.2) else 1.0
-        _prefixes = ['', f'{_char_name}_Model/', f'{_char_name}/', 'Root/', 'Model/']
-        _bone_records = []
-        for _b in _master_arm.data.bones:
-            pts = []
-            cur = _b
-            while cur is not None:
-                pts.append(cur.name)
-                cur = cur.parent
-            pts.reverse()
-            cands = [_b.name]
-            for k in range(len(pts)):
-                sub = '/'.join(pts[k:])
-                cands.append(sub)
-                for _pf in _prefixes:
-                    full_sub = _pf + sub
-                    cands.append(f'path_{_zlib.crc32(full_sub.encode("utf-8"))}')
-            loc_m = (_b.parent.matrix_local.inverted() @ _b.matrix_local) if _b.parent else _b.matrix_local
-            rest_q = loc_m.to_quaternion()
-            inv_rest_q = rest_q.inverted()
-            rest_t = loc_m.translation.copy()
-            _bone_records.append((_b.name, list(dict.fromkeys(cands)), rest_q, inv_rest_q, rest_t))
-
-        if _master_arm.animation_data is None:
-            _master_arm.animation_data_create()
-        try:
-            bpy.context.scene.render.fps = 60
-            bpy.context.scene.render.fps_base = 1.0
-        except Exception:
-            pass
-
-        for _ap in _anim_files:
-            try:
-                _cname, _rot_c, _pos_c = _load_unity_anim_fast(_ap)
-                if not _rot_c and not _pos_c:
-                    continue
-                _short_name = _cname
-                if _char_name and _short_name.startswith(_char_name + '_Ani_'):
-                    _short_name = _short_name[len(_char_name) + 5:]
-                elif _char_name and _short_name.startswith(_char_name + '_'):
-                    _short_name = _short_name[len(_char_name) + 1:]
-                _act = bpy.data.actions.new(name=_short_name or _cname)
-                _act.use_fake_user = True
-                _slot = None
-                if hasattr(_act, 'slots') and _anim_utils is not None:
-                    _slot = _act.slots.new('OBJECT', _master_arm.name)
-                    _master_arm.animation_data.action = _act
-                    _master_arm.animation_data.action_slot = _slot
-                    _fcurves = _anim_utils.action_ensure_channelbag_for_slot(_act, _slot).fcurves
-                else:
-                    _fcurves = _act.fcurves
-
-                _bone_tracks = []
-                for _bname, _cands, _rq, _inv_rq, _rt in _bone_records:
-                    _rc_hit = next((_rot_c[_c] for _c in _cands if _c in _rot_c), None)
-                    _pc_hit = next((_pos_c[_c] for _c in _cands if _c in _pos_c), None)
-                    if _rc_hit is None and _pc_hit is None:
-                        continue
-                    _dqs = None
-                    if _rc_hit is not None:
-                        _ts, _qvs = _rc_hit
-                        if len(_ts) > 120:
-                            _step = max(1, len(_ts) // 90)
-                            _idx = list(range(0, len(_ts) - 1, _step)) + [len(_ts) - 1]
-                            _ts = [_ts[i] for i in _idx]
-                            _qvs = [_qvs[i] for i in _idx]
-                        _prev_q = None
-                        _rows = []
-                        for _t, (_qx, _qy, _qz, _qw) in zip(_ts, _qvs):
-                            _uq = _Quat((_qw, _qx, -_qy, -_qz))
-                            _dq = _inv_rq @ _uq
-                            if _prev_q is not None and _prev_q.dot(_dq) < 0.0:
-                                _dq = -_dq
-                            _prev_q = _dq
-                            _rows.append((1.0 + _t * 60.0, _dq))
-                        _dqs = _rows
-                        _bname_q = _bname.replace('\\', '\\\\').replace('"', '\\"')
-                        _dp = f'pose.bones["{_bname_q}"].rotation_quaternion'
-                        for _ci, _attr_i in enumerate((0, 1, 2, 3)):
-                            _fc = _fcurves.new(data_path=_dp, index=_attr_i)
-                            _fc.keyframe_points.add(len(_rows))
-                            _co = []
-                            for _fr, _dq in _rows:
-                                _co.append(_fr)
-                                _co.append(float(_dq[_attr_i]))
-                            _fc.keyframe_points.foreach_set('co', _co)
-                            _fc.update()
-
-                    if _pc_hit is not None:
-                        _pts, _pvs = _pc_hit
-                        _is_root_bone = (_bname.lower() in ('bip001', 'root', 'bone_root', 'bip001 pelvis'))
-                        if not _is_root_bone:
-                            _max_pd = max(
-                                (_Vec((-_px * _pos_scale, _py * _pos_scale, _pz * _pos_scale)) - _rt).length
-                                for _px, _py, _pz in _pvs[::max(1, len(_pvs) // 8)]
-                            ) if _pvs else 0.0
-                            _include_pos = _max_pd > 1e-3
-                        else:
-                            _include_pos = True
-                        if _include_pos and _pvs:
-                            if len(_pts) > 120:
-                                _step = max(1, len(_pts) // 90)
-                                _idx = list(range(0, len(_pts) - 1, _step)) + [len(_pts) - 1]
-                                _pts = [_pts[i] for i in _idx]
-                                _pvs = [_pvs[i] for i in _idx]
-                            _prows = []
-                            for _t, (_px, _py, _pz) in zip(_pts, _pvs):
-                                _up = _Vec((-_px * _pos_scale, _py * _pos_scale, _pz * _pos_scale))
-                                _dl = _inv_rq @ (_up - _rt)
-                                _prows.append((1.0 + _t * 60.0, _dl))
-                            _dp = f'pose.bones["{_bname_q}"].location'
-                            for _ci in (0, 1, 2):
-                                _fc = _fcurves.new(data_path=_dp, index=_ci)
-                                _fc.keyframe_points.add(len(_prows))
-                                _co = []
-                                for _fr, _dl in _prows:
-                                    _co.append(_fr)
-                                    _co.append(float(_dl[_ci]))
-                                _fc.keyframe_points.foreach_set('co', _co)
-                                _fc.update()
-                    _bone_tracks.append((_bname, _dqs))
-
-                if len(_fcurves) > 0:
-                    _tr = _master_arm.animation_data.nla_tracks.new()
-                    _tr.name = _act.name
-                    _st = _tr.strips.new(_act.name, 1, _act)
-                    if hasattr(_st, 'action_slot') and _slot is not None:
-                        _st.action_slot = _slot
-                    _tr.mute = True
-                    _baked_actions.append((_act, _slot))
-                else:
-                    bpy.data.actions.remove(_act, do_unlink=True)
-            except Exception as _ae:
-                print(f'WARN anim bake {_ap.name}: {_ae}', flush=True)
-
-        _master_arm.animation_data.action = None
-        for _pb in _master_arm.pose.bones:
-            _pb.rotation_quaternion = (1.0, 0.0, 0.0, 0.0)
-            _pb.location = (0.0, 0.0, 0.0)
-            _pb.scale = (1.0, 1.0, 1.0)
-        print(f'Baked {len(_baked_actions)} animation Action(s) onto {_master_arm.name}', flush=True)
-
-try:
-    bpy.data.orphans_purge(do_local_ids=True, do_linked_ids=True, do_recursive=True)
-except Exception:
-    pass
-
-# Export GLB (preserving raw Unity bone axes for OpenZenless 3D Viewer & embedded Actions/Morphs)
-_gltf_kw = {'filepath': _out_glb, 'export_format': 'GLB'}
-if _is_char_dir:
-    try:
-        _grna = bpy.ops.export_scene.gltf.get_rna_type().properties
-        if 'export_skins' in _grna:
-            _gltf_kw['export_skins'] = True
-        if 'export_morph' in _grna:
-            _gltf_kw['export_morph'] = True
-        if 'export_morph_normal' in _grna:
-            _gltf_kw['export_morph_normal'] = True
-        if _baked_actions:
-            if 'export_animations' in _grna:
-                _gltf_kw['export_animations'] = True
-            if 'export_force_sampling' in _grna:
-                _gltf_kw['export_force_sampling'] = False
-            if 'export_animation_mode' in _grna:
-                _gltf_kw['export_animation_mode'] = 'ACTIONS'
-            elif 'export_nla_strips' in _grna:
-                _gltf_kw['export_nla_strips'] = True
-    except Exception:
-        pass
-bpy.ops.export_scene.gltf(**_gltf_kw)
-
-# Convert master armature bone orientations to clean Blender limb-aligned orientations + conjugate Actions & save .blend
-if _save_blend:
-    if _master_arm is not None and fbxs:
-        try:
-            _raw_mats = {b.name: b.matrix_local.copy() for b in _master_arm.data.bones}
-            _raw_parents = {b.name: (b.parent.name if b.parent else None) for b in _master_arm.data.bones}
-            _before_tmp = set(bpy.data.objects)
-            _raw_s = sum(abs(float(v)) for v in _master_arm.matrix_world.to_scale()) / 3.0
-            _imp_s = None
-            try:
-                _fbx_import_call(fbxs[0], auto_orient=True)
-                _tmp_new = [o for o in bpy.data.objects if o not in _before_tmp]
-                _tmp_arms = [o for o in _tmp_new if o.type == 'ARMATURE']
-                if _tmp_arms:
-                    _ts = min((max(abs(float(v)) for v in o.matrix_world.to_scale()) for o in _tmp_arms), default=1.0)
-                    if 0.0 < _ts < 0.1 and _raw_s > 0.2:
-                        for o in _tmp_new:
-                            bpy.data.objects.remove(o, do_unlink=True)
-                        _fbx_import_call(fbxs[0], global_scale=1.0 / _ts, auto_orient=True)
-                        _tmp_new = [o for o in bpy.data.objects if o not in _before_tmp]
-                        _tmp_arms = [o for o in _tmp_new if o.type == 'ARMATURE']
-                _auto_arm = max(_tmp_arms, key=lambda a: len(a.data.bones), default=None) if _tmp_arms else None
-                if _auto_arm is not None:
-                    _auto_info = {
-                        _re.sub(r'\.[0-9]+$', '', b.name): (b.head_local.copy(), b.tail_local.copy(), b.matrix_local.copy())
-                        for b in _auto_arm.data.bones
-                    }
-                    bpy.context.view_layer.objects.active = _master_arm
-                    bpy.ops.object.mode_set(mode='EDIT')
-                    for _eb in _master_arm.data.edit_bones:
-                        _ai = _auto_info.get(_eb.name)
-                        if _ai is not None:
-                            _eb.head = _ai[0]
-                            _eb.tail = _ai[1]
-                            if (_eb.tail - _eb.head).length < 1e-5:
-                                _eb.tail = _eb.head + _Vec((0.0, 0.02, 0.0))
-                            try:
-                                _, _roll = _ai[2].to_3x3().to_quaternion(), 0.0
-                                _eb.align_roll((_ai[2].to_3x3() @ _Vec((0.0, 0.0, 1.0))))
-                            except Exception:
-                                pass
-                    bpy.ops.object.mode_set(mode='OBJECT')
-
-                    # Conjugate all baked rotation_quaternion & location FCurves from raw axes -> auto axes
-                    _D_q = {}
-                    _D_loc = {}
-                    for _b in _master_arm.data.bones:
-                        _rm = _raw_mats.get(_b.name)
-                        if _rm is None:
-                            continue
-                        _D_q[_b.name] = (_b.matrix_local.to_3x3().inverted() @ _rm.to_3x3()).to_quaternion()
-                        _pn = _raw_parents.get(_b.name)
-                        _rp = _raw_mats.get(_pn) if _pn else None
-                        if _rp is not None:
-                            _D_loc[_b.name] = (_b.matrix_local.to_3x3().inverted() @ _rp.to_3x3()) @ _rm.to_3x3().inverted()
-                        else:
-                            _D_loc[_b.name] = _b.matrix_local.to_3x3().inverted()
-
-                    if _baked_actions:
-                        from bpy_extras import anim_utils as _anim_utils
-                    for _act, _slot in _baked_actions:
-                        _fcs = _anim_utils.action_ensure_channelbag_for_slot(_act, _slot).fcurves if (hasattr(_act, 'slots') and _slot is not None) else _act.fcurves
-                        _by_bone_q = {}
-                        _by_bone_p = {}
-                        for _fc in _fcs:
-                            _dp = _fc.data_path
-                            if _dp.startswith('pose.bones[') and _dp.endswith('].rotation_quaternion'):
-                                _bn = _json.loads(_dp[len('pose.bones['):-len('].rotation_quaternion')])
-                                _by_bone_q.setdefault(_bn, {})[_fc.array_index] = _fc
-                            elif _dp.startswith('pose.bones[') and _dp.endswith('].location'):
-                                _bn = _json.loads(_dp[len('pose.bones['):-len('].location')])
-                                _by_bone_p.setdefault(_bn, {})[_fc.array_index] = _fc
-                        for _bn, _imap in _by_bone_q.items():
-                            _dq_conv = _D_q.get(_bn)
-                            if _dq_conv is None or len(_imap) != 4:
-                                continue
-                            _dq_inv = _dq_conv.inverted()
-                            _npts = len(_imap[0].keyframe_points)
-                            _bufs = []
-                            for _ci in range(4):
-                                _arr = [0.0] * (_npts * 2)
-                                _imap[_ci].keyframe_points.foreach_get('co', _arr)
-                                _bufs.append(_arr)
-                            for _ki in range(_npts):
-                                _vi = _ki * 2 + 1
-                                _q = _Quat((_bufs[0][_vi], _bufs[1][_vi], _bufs[2][_vi], _bufs[3][_vi]))
-                                _nq = _dq_conv @ _q @ _dq_inv
-                                for _ci in range(4):
-                                    _bufs[_ci][_vi] = float(_nq[_ci])
-                            for _ci in range(4):
-                                _imap[_ci].keyframe_points.foreach_set('co', _bufs[_ci])
-                                _imap[_ci].update()
-                        for _bn, _imap in _by_bone_p.items():
-                            _rm = _raw_mats.get(_bn)
-                            _b_final = _master_arm.data.bones.get(_bn)
-                            if _rm is None or _b_final is None or len(_imap) != 3:
-                                continue
-                            _M_p = _b_final.matrix_local.to_3x3().inverted() @ _rm.to_3x3()
-                            _npts = len(_imap[0].keyframe_points)
-                            _bufs = []
-                            for _ci in range(3):
-                                _arr = [0.0] * (_npts * 2)
-                                _imap[_ci].keyframe_points.foreach_get('co', _arr)
-                                _bufs.append(_arr)
-                            for _ki in range(_npts):
-                                _vi = _ki * 2 + 1
-                                _v = _M_p @ _Vec((_bufs[0][_vi], _bufs[1][_vi], _bufs[2][_vi]))
-                                for _ci in range(3):
-                                    _bufs[_ci][_vi] = float(_v[_ci])
-                            for _ci in range(3):
-                                _imap[_ci].keyframe_points.foreach_set('co', _bufs[_ci])
-                                _imap[_ci].update()
-            finally:
-                for o in [obj for obj in bpy.data.objects if obj not in _before_tmp and obj != _master_arm]:
-                    try:
-                        bpy.data.objects.remove(o, do_unlink=True)
-                    except Exception:
-                        pass
-                try:
-                    bpy.data.orphans_purge(do_local_ids=True, do_linked_ids=True, do_recursive=True)
-                except Exception:
-                    pass
-        except Exception as _be:
-            print(f'WARN auto-orient .blend step: {_be}', flush=True)
-
-    try:
-        bpy.ops.file.pack_all()
-    except Exception as _pe:
-        print(f'WARN pack_all: {_pe}', flush=True)
-    bpy.ops.wm.save_as_mainfile(filepath=_save_blend, compress=True)
-    print(f'Saved pre-rigged Blender project -> {_save_blend}', flush=True)
-'''
-
-
 def _blender_convert_chunk(
     blender: str,
     char_dir: Path,
@@ -1855,15 +691,21 @@ def _blender_convert_chunk(
         "allow_fuzzy": bool(allow_fuzzy_fallback),
         "max_anims": max_anims,
     }
-    py_expr = f"import json as _init_json\n_CFG = _init_json.loads({json.dumps(cfg_dict)!r})\n" + _BLENDER_CONVERT_SCRIPT
-    with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False, encoding="utf-8") as tf:
-        tf.write(py_expr)
-        script_path = Path(tf.name)
-    env = {**os.environ, **cfg.configure_gpu_env(apply=False)}
+    blender_script = Path(__file__).with_name("blender_convert.py")
+    if not blender_script.is_file():
+        raise FileNotFoundError(f"Missing Blender conversion script: {blender_script}")
+    with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False, encoding="utf-8") as cf:
+        json.dump(cfg_dict, cf)
+        cfg_path = Path(cf.name)
+    env = {**os.environ, **cfg.configure_gpu_env(apply=False), "OPENZENLESS_BLENDER_CFG": str(cfg_path)}
     try:
-        return run_streaming_cmd([blender, "--background", "--python-exit-code", "1", "--python", str(script_path)], env=env, log_cb=log_cb)
+        return run_streaming_cmd(
+            [blender, "--background", "--python-exit-code", "1", "--python", str(blender_script), "--", str(cfg_path)],
+            env=env,
+            log_cb=log_cb,
+        )
     finally:
-        script_path.unlink(missing_ok=True)
+        cfg_path.unlink(missing_ok=True)
 
 
 def _convert_dir_to_glb(
@@ -2398,96 +1240,73 @@ def export_character_full(
     game_root: Path | None = None,
     export_shaders: bool = False,
 ) -> int:
-    script = cfg.EXTRACTOR_ROOT / "lib" / "extract_character_v2.py"
-    if not script.exists():
-        oz_chars = load_oz_character_index()
-        matched_name = None
-        if oz_chars:
-            matched_name = char_name if char_name in oz_chars else next(
-                (k for k in oz_chars if k.lower() == char_name.lower()), None
-            )
-        if matched_name and cfg.can_run_cli():
-            return _export_oz_entry(
-                matched_name,
-                oz_chars[matched_name],
-                oz_chars,
-                out_dir=out_dir,
-                convert_glb=convert_glb,
-                log_cb=log_cb,
-                game_root=game_root,
-                export_shaders=export_shaders,
-                fallback_subdir="",
-            )
-
-        chars = load_character_index()
-        blocks = chars.get(char_name)
-        if blocks and cfg.can_run_cli():
-            root_eff = game_root or cfg.GAME_ROOT
-            resolved = ensure_required_blks(
-                root_eff,
-                blocks,
-                include_deps=False,
-                log_cb=log_cb,
-                label=char_name,
-                sync_index=True,
-            )
-            if resolved:
-                dest = (out_dir or (cfg.FINAL_ROOT / "Exports")) / char_name
-                char_short = _char_short_name(char_name, chars.keys())
-                _emit(log_cb, f"Exporting {char_name} from {len(resolved)} .blk(s) via AnimeStudio.CLI (filter={char_short}) -> {dest}")
-                types_list = ["Animator", "Avatar", "Mesh", "Texture2D", "Material"]
-                if export_shaders:
-                    types_list.append("Shader")
-                last_rc = export_blks_batch(
-                    resolved, dest,
-                    types=types_list,
-                    export_mode="Convert",
-                    name_filter=char_short,
-                    log_cb=log_cb,
-                    diffuse_only=False,
-                )
-                rc_anim = export_blks_batch(
-                    resolved, dest,
-                    types=["AnimationClip"],
-                    export_mode="Convert",
-                    name_filter=char_short,
-                    log_cb=log_cb,
-                )
-                if rc_anim != 0:
-                    _emit(log_cb, f"WARNING: AnimationClip export returned rc={rc_anim} (some clips could not be decoded).")
-                if convert_glb and last_rc == 0:
-                    rc_glb = _convert_dir_to_glb(dest, char_name, log_cb=log_cb, anim_dir=dest / "AnimationClip")
-                    if rc_glb != 0:
-                        last_rc = rc_glb
-                return last_rc
-        raise FileNotFoundError(
-            f"Missing {script} (and AnimeStudio.CLI.exe fallback unavailable). "
-            "Point OpenZenless to your FinalOutput/Extractor folder."
+    oz_chars = load_oz_character_index()
+    matched_name = None
+    if oz_chars:
+        matched_name = char_name if char_name in oz_chars else next(
+            (k for k in oz_chars if k.lower() == char_name.lower()), None
         )
-    rc = run_streaming_cmd([sys.executable, str(script), char_name], log_cb=log_cb)
-    if rc != 0:
-        return rc
-    if convert_glb:
-        blender = cfg.find_blender()
-        if not blender:
-            _emit(log_cb, "WARNING: blender not found in PATH; skipping GLB conversion.")
-        else:
-            bl_script = cfg.EXTRACTOR_ROOT / "lib" / "blender_export_character.py"
-            rc = run_streaming_cmd([blender, "-b", "--python", str(bl_script), "--", char_name], log_cb=log_cb)
-            if rc != 0:
-                return rc
-            morph_script = cfg.EXTRACTOR_ROOT / "lib" / "inject_character_facial_morphs.py"
-            if morph_script.exists():
-                rc = run_streaming_cmd([sys.executable, str(morph_script), "--char", char_name, "--force"], log_cb=log_cb)
-                if rc != 0:
-                    return rc
-    src_char_dir = cfg.FINAL_ROOT / "Characters" / char_name
-    if out_dir is not None and src_char_dir.exists():
-        dest = out_dir / char_name
-        if dest.resolve() != src_char_dir.resolve():
-            _emit(log_cb, f"Copying {src_char_dir} -> {dest}")
-            shutil.copytree(src_char_dir, dest, dirs_exist_ok=True)
-    return 0
+    if matched_name and cfg.can_run_cli():
+        return _export_oz_entry(
+            matched_name,
+            oz_chars[matched_name],
+            oz_chars,
+            out_dir=out_dir,
+            convert_glb=convert_glb,
+            log_cb=log_cb,
+            game_root=game_root,
+            export_shaders=export_shaders,
+            fallback_subdir="",
+        )
+
+    chars = load_character_index()
+    blocks = chars.get(char_name)
+    if blocks and cfg.can_run_cli():
+        root_eff = game_root or cfg.GAME_ROOT
+        resolved = ensure_required_blks(
+            root_eff,
+            blocks,
+            include_deps=False,
+            log_cb=log_cb,
+            label=char_name,
+            sync_index=True,
+        )
+        if resolved:
+            dest = (out_dir or (cfg.FINAL_ROOT / "Exports")) / char_name
+            char_short = _char_short_name(char_name, chars.keys())
+            _emit(log_cb, f"Exporting {char_name} from {len(resolved)} .blk(s) via AnimeStudio.CLI (filter={char_short}) -> {dest}")
+            types_list = ["Animator", "Avatar", "Mesh", "Texture2D", "Material"]
+            if export_shaders:
+                types_list.append("Shader")
+            last_rc = export_blks_batch(
+                resolved, dest,
+                types=types_list,
+                export_mode="Convert",
+                name_filter=char_short,
+                log_cb=log_cb,
+                diffuse_only=False,
+            )
+            if _EXPORT_CANCEL.is_set():
+                return 130
+            rc_anim = export_blks_batch(
+                resolved, dest,
+                types=["AnimationClip"],
+                export_mode="Convert",
+                name_filter=char_short,
+                log_cb=log_cb,
+            )
+            if rc_anim != 0 and not _EXPORT_CANCEL.is_set():
+                _emit(log_cb, f"WARNING: AnimationClip export returned rc={rc_anim} (some clips could not be decoded).")
+            if convert_glb and last_rc == 0 and not _EXPORT_CANCEL.is_set():
+                rc_glb = _convert_dir_to_glb(dest, char_name, log_cb=log_cb, anim_dir=dest / "AnimationClip")
+                if rc_glb != 0:
+                    last_rc = rc_glb
+            return last_rc
+    if not cfg.can_run_cli():
+        raise FileNotFoundError(
+            "AnimeStudio.CLI.exe or runtime is unavailable. Open Tools & Dependencies (or run `openzenless setup-tools`)."
+        )
+    raise KeyError(f"Character '{char_name}' not found in OZ index.")
 
 
 _ENTITY_SUBDIR_MAP = {
@@ -2552,6 +1371,9 @@ def export_character_family(
         return 1
     first_rc = 0
     for idx, cid in enumerate(clean_ids, 1):
+        if _EXPORT_CANCEL.is_set():
+            _emit(log_cb, "[Cancelled] Family export stopped by user.")
+            return 130
         _emit(log_cb, f"[{idx}/{len(clean_ids)}] Exporting family member {cid}...")
         try:
             rc = export_character_full(
@@ -2563,7 +1385,7 @@ def export_character_family(
             rc = 1
         if rc != 0 and first_rc == 0:
             first_rc = rc
-    return first_rc
+    return 130 if _EXPORT_CANCEL.is_set() else first_rc
 
 
 def _export_oz_anims_entry(
@@ -2708,308 +1530,310 @@ def export_scene_map(
     game_root: Path | None = None,
     export_shaders: bool = False,
 ) -> int:
-    script = cfg.EXTRACTOR_ROOT / "lib" / "export_maps_pipeline.py"
-    if not script.exists():
-        oz_maps = load_oz_map_index()
-        if oz_maps and cfg.can_run_cli():
-            oz_targets: list[tuple[str, dict]] = []
-            if not stage_name or stage_name.lower() == "all":
-                oz_targets = list(oz_maps.items())
-            elif stage_name in oz_maps:
-                oz_targets = [(stage_name, oz_maps[stage_name])]
-            else:
-                ci_match = next((k for k in oz_maps if k.lower() == stage_name.lower()), None)
-                if ci_match is not None:
-                    oz_targets = [(ci_match, oz_maps[ci_match])]
-            if oz_targets:
-                root = game_root or cfg.GAME_ROOT
-                base_out = out_dir or (cfg.FINAL_ROOT / "Exports")
-                map_types = ["GameObject"] + (["Shader"] if export_shaders else [])
-                log_lock = threading.Lock()
+    _ = resume
+    if _EXPORT_CANCEL.is_set():
+        return 130
+    oz_maps = load_oz_map_index()
+    if oz_maps and cfg.can_run_cli():
+        oz_targets: list[tuple[str, dict]] = []
+        if not stage_name or stage_name.lower() == "all":
+            oz_targets = list(oz_maps.items())
+        elif stage_name in oz_maps:
+            oz_targets = [(stage_name, oz_maps[stage_name])]
+        else:
+            ci_match = next((k for k in oz_maps if k.lower() == stage_name.lower()), None)
+            if ci_match is not None:
+                oz_targets = [(ci_match, oz_maps[ci_match])]
+        if oz_targets:
+            root = game_root or cfg.GAME_ROOT
+            base_out = out_dir or (cfg.FINAL_ROOT / "Exports")
+            map_types = ["GameObject"] + (["Shader"] if export_shaders else [])
+            log_lock = threading.Lock()
 
-                def _safe_log(msg: str):
-                    if log_cb is not None:
-                        with log_lock:
-                            log_cb(msg)
+            def _safe_log(msg: str):
+                if log_cb is not None:
+                    with log_lock:
+                        log_cb(msg)
 
-                def _export_one_oz_map(sname: str, entry: dict) -> int:
-                    req_blks = collect_map_required_blks(sname, entry)
-                    st_pre = entry.get("streaming") or {}
-                    p_hashes = (st_pre.get("hashes") or ()) if isinstance(st_pre, dict) else ()
-                    b_hashes = entry.get("bundle_hashes") or ()
-                    if req_blks or p_hashes or b_hashes:
-                        ensure_required_blks(
-                            root,
-                            req_blks,
-                            path_hashes=p_hashes,
-                            bundle_hashes=b_hashes,
-                            include_deps=True,
-                            log_cb=_safe_log,
-                            label=f"map {sname}",
-                            sync_index=True,
-                        )
-                        ref_m = load_oz_map_index().get(sname)
-                        if isinstance(ref_m, dict):
-                            entry = ref_m
-                    if not _zzz_cab_map_exists():
-                        _emit(_safe_log, f"WARNING: CABMap ZZZ.bin not available for {sname}; skipping.")
-                        return 1
-                    dest = base_out / sname
-                    dest.mkdir(parents=True, exist_ok=True)
-                    rc = 0
-                    st = entry.get("streaming")
-                    bs = entry.get("base_scene")
-                    extra_scenes = [
-                        es for es in (entry.get("extra_scenes") or ())
-                        if isinstance(es, dict) and es.get("blk")
-                    ]
-                    has_st = isinstance(st, dict) and bool(st.get("blks")) and bool(st.get("hashes"))
-                    has_bs = isinstance(bs, dict) and bool(bs.get("blk"))
-
-                    def _do_streaming() -> int:
-                        stream_blks = [
-                            p for b in st["blks"]
-                            if (p := cfg.resolve_blk_path(root, b)) is not None
-                        ]
-                        if not stream_blks:
-                            return 0
-                        _emit(
-                            _safe_log,
-                            f"Exporting {sname} Streaming ({len(st['hashes'])} sectors across {len(stream_blks)} .blk(s)) -> {dest / 'Streaming'}",
-                        )
-                        hash_file: Path | None = None
-                        try:
-                            with tempfile.NamedTemporaryFile("w", suffix=".hashes", delete=False, encoding="utf-8") as hf:
-                                hf.write("\n".join(str(h) for h in st["hashes"]) + "\n")
-                                hash_file = Path(hf.name)
-                            return export_blks_batch(
-                                stream_blks,
-                                dest / "Streaming",
-                                types=map_types,
-                                export_mode="Convert",
-                                log_cb=_safe_log,
-                                use_cab_map=True,
-                                diffuse_only=(not export_shaders),
-                                skip_proxies=True,
-                                container_hash_file=hash_file,
-                                group_assets="BySource",
-                                skip_animations=True,
-                            )
-                        finally:
-                            if hash_file is not None:
-                                hash_file.unlink(missing_ok=True)
-
-                    def _do_basescene() -> int:
-                        bs_path = cfg.resolve_blk_path(root, bs["blk"])
-                        if bs_path is None:
-                            return 0
-                        _emit(
-                            _safe_log,
-                            f"Exporting {sname} BaseScene ({bs_path.name}, cab={bs.get('cab', '')}) -> {dest / 'BaseScene'}",
-                        )
-                        return export_blk_asset_types(
-                            bs_path,
-                            dest / "BaseScene",
-                            types=map_types,
-                            export_mode="Convert",
-                            log_cb=_safe_log,
-                            map_op="CABMap",
-                            map_name="ZZZ",
-                            diffuse_only=(not export_shaders),
-                            skip_proxies=True,
-                            cab_filter=bs.get("cab", ""),
-                            group_assets="BySource",
-                            skip_animations=True,
-                        )
-
-                    def _do_extrascene(idx: int, es: dict) -> int:
-                        es_path = cfg.resolve_blk_path(root, es["blk"])
-                        if es_path is None:
-                            return 0
-                        sub_dir = dest / f"ExtraScene_{idx}"
-                        _emit(
-                            _safe_log,
-                            f"Exporting {sname} ExtraScene_{idx} ({es_path.name}, cab={es.get('cab', '')}) -> {sub_dir}",
-                        )
-                        return export_blk_asset_types(
-                            es_path,
-                            sub_dir,
-                            types=map_types,
-                            export_mode="Convert",
-                            log_cb=_safe_log,
-                            map_op="CABMap",
-                            map_name="ZZZ",
-                            diffuse_only=(not export_shaders),
-                            skip_proxies=True,
-                            cab_filter=es.get("cab", ""),
-                            group_assets="BySource",
-                            skip_animations=True,
-                        )
-
-                    sub_count = int(has_st) + int(has_bs) + len(extra_scenes)
-                    if workers > 1 and len(oz_targets) == 1 and sub_count >= 2:
-                        with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, sub_count)) as subpool:
-                            subfuts = []
-                            if has_st:
-                                subfuts.append(subpool.submit(_do_streaming))
-                            if has_bs:
-                                subfuts.append(subpool.submit(_do_basescene))
-                            for idx, es in enumerate(extra_scenes):
-                                subfuts.append(subpool.submit(_do_extrascene, idx, es))
-                            for sfut in subfuts:
-                                rc_sub = sfut.result()
-                                if rc_sub != 0 and rc == 0:
-                                    rc = rc_sub
-                    else:
-                        if has_st:
-                            rc_st = _do_streaming()
-                            if rc_st != 0:
-                                rc = rc_st
-                        if has_bs:
-                            rc_bs = _do_basescene()
-                            if rc_bs != 0:
-                                rc = rc_bs
-                        for idx, es in enumerate(extra_scenes):
-                            rc_es = _do_extrascene(idx, es)
-                            if rc_es != 0 and rc == 0:
-                                rc = rc_es
-
-                    if rc == 0 or list(dest.rglob("*.fbx")):
-                        rc_glb = _convert_dir_to_glb(dest, sname, log_cb=_safe_log)
-                        if rc_glb != 0:
-                            rc = rc_glb
-                    return rc
-
-                last_rc = 0
-                if workers > 1 and len(oz_targets) > 1:
-                    with concurrent.futures.ThreadPoolExecutor(max_workers=min(workers, len(oz_targets))) as pool:
-                        futs = [pool.submit(_export_one_oz_map, sname, entry) for sname, entry in oz_targets]
-                        for fut in concurrent.futures.as_completed(futs):
-                            rc_one = fut.result()
-                            if rc_one != 0:
-                                last_rc = rc_one
-                else:
-                    for sname, entry in oz_targets:
-                        rc_one = _export_one_oz_map(sname, entry)
-                        if rc_one != 0:
-                            last_rc = rc_one
-                return last_rc
-
-        stages = load_curated_map_index()
-        if cfg.can_run_cli() and stages:
-            files_root = cfg.resolve_files_root(game_root or cfg.GAME_ROOT)
-            blocks_dir = files_root / "Blocks"
-            targets = (
-                [(stage_name, stages[stage_name])]
-                if stage_name and stage_name.lower() != "all" and stage_name in stages
-                else list(stages.items()) if (not stage_name or stage_name.lower() == "all") else []
-            )
-            if targets:
-                base_out = out_dir or (cfg.FINAL_ROOT / "Exports")
-                last_rc = 0
-                for sname, blocks in targets:
-                    resolved = ensure_required_blks(
-                        game_root or cfg.GAME_ROOT,
-                        blocks,
+            def _export_one_oz_map(sname: str, entry: dict) -> int:
+                if _EXPORT_CANCEL.is_set():
+                    return 130
+                req_blks = collect_map_required_blks(sname, entry)
+                st_pre = entry.get("streaming") or {}
+                p_hashes = (st_pre.get("hashes") or ()) if isinstance(st_pre, dict) else ()
+                b_hashes = entry.get("bundle_hashes") or ()
+                if req_blks or p_hashes or b_hashes:
+                    ensure_required_blks(
+                        root,
+                        req_blks,
+                        path_hashes=p_hashes,
+                        bundle_hashes=b_hashes,
                         include_deps=True,
-                        log_cb=log_cb,
-                        label=sname,
+                        log_cb=_safe_log,
+                        label=f"map {sname}",
                         sync_index=True,
                     )
-                    if not resolved:
-                        continue
-                    dest = base_out / sname
-                    cab_active = _zzz_cab_map_exists()
+                    ref_m = load_oz_map_index().get(sname)
+                    if isinstance(ref_m, dict):
+                        entry = ref_m
+                if _EXPORT_CANCEL.is_set():
+                    return 130
+                if not _zzz_cab_map_exists():
+                    _emit(_safe_log, f"WARNING: CABMap ZZZ.bin not available for {sname}; skipping.")
+                    return 1
+                dest = base_out / sname
+                dest.mkdir(parents=True, exist_ok=True)
+                rc = 0
+                st = entry.get("streaming")
+                bs = entry.get("base_scene")
+                extra_scenes = [
+                    es for es in (entry.get("extra_scenes") or ())
+                    if isinstance(es, dict) and es.get("blk")
+                ]
+                has_st = isinstance(st, dict) and bool(st.get("blks")) and bool(st.get("hashes"))
+                has_bs = isinstance(bs, dict) and bool(bs.get("blk"))
+
+                def _do_streaming() -> int:
+                    if _EXPORT_CANCEL.is_set():
+                        return 130
+                    stream_blks = [
+                        p for b in st["blks"]
+                        if (p := cfg.resolve_blk_path(root, b)) is not None
+                    ]
+                    if not stream_blks:
+                        return 0
                     _emit(
-                        log_cb,
-                        f"Exporting map {sname} ({len(resolved)} .blk(s)) via AnimeStudio.CLI "
-                        f"({'CABMap' if cab_active else 'legacy'} mode) -> {dest}",
+                        _safe_log,
+                        f"Exporting {sname} Streaming ({len(st['hashes'])} sectors across {len(stream_blks)} .blk(s)) -> {dest / 'Streaming'}",
                     )
-                    if cab_active:
-                        map_types = ["GameObject"]
-                        if export_shaders:
-                            map_types.append("Shader")
-                        clean_stage = re.sub(r"^(?:Stage|Env|Scene|Map)_", "", sname)
-                        st_toks = [t.lower() for t in clean_stage.split("_") if len(t) >= 3 and not t.isdigit()]
-                        stage_tokens_str = ",".join(st_toks)
-                        rc = export_blks_batch(
-                            resolved, dest,
+                    hash_file: Path | None = None
+                    try:
+                        with tempfile.NamedTemporaryFile("w", suffix=".hashes", delete=False, encoding="utf-8") as hf:
+                            hf.write("\n".join(str(h) for h in st["hashes"]) + "\n")
+                            hash_file = Path(hf.name)
+                        return export_blks_batch(
+                            stream_blks,
+                            dest / "Streaming",
                             types=map_types,
                             export_mode="Convert",
-                            name_filter="",
-                            log_cb=log_cb,
+                            log_cb=_safe_log,
                             use_cab_map=True,
                             diffuse_only=(not export_shaders),
                             skip_proxies=True,
-                            stage_tokens=stage_tokens_str,
+                            container_hash_file=hash_file,
+                            group_assets="BySource",
+                            skip_animations=True,
                         )
-                    else:
-                        map_types = ["Mesh", "Texture2D", "GameObject", "Animator", "Material"]
-                        if export_shaders:
-                            map_types.append("Shader")
-                        rc = export_blks_batch(
-                            resolved, dest,
-                            types=map_types,
-                            export_mode="Convert",
-                            name_filter="",
-                            log_cb=log_cb,
-                            use_cab_map=False,
-                        )
-                        _mat_map, mat_blks, mat_texs = resolve_material_textures(dest)
-                        tex_blk_names, tex_pat = load_stage_texture_blocks_for_dir(sname, dest)
-                        all_tex_blks = list(dict.fromkeys(mat_blks + tex_blk_names))[:96]
-                        if all_tex_blks:
-                            seen_names = {p.name for p in resolved}
-                            extra_tex = [
-                                blocks_dir / os.path.basename(b)
-                                for b in all_tex_blks
-                                if os.path.basename(b) not in seen_names and (blocks_dir / os.path.basename(b)).is_file()
-                            ]
-                            if extra_tex:
-                                extra_pat = tex_pat
-                                if mat_texs:
-                                    mat_re = "|".join(re.escape(t) for t in mat_texs[:300])
-                                    extra_pat = f"(?:{tex_pat})|(?:^(?:{mat_re})$)" if tex_pat else f"^(?:{mat_re})$"
-                                _emit(log_cb, f"Exporting shared map Texture2Ds ({len(extra_tex)} .blk(s), {len(_mat_map)} Material PathIDs resolved) -> {dest}")
-                                export_blks_batch(
-                                    extra_tex, dest,
-                                    types=["Texture2D"],
-                                    export_mode="Convert",
-                                    name_filter=extra_pat,
-                                    log_cb=log_cb,
-                                    use_cab_map=False,
-                                )
-                    if rc == 0 or (dest.exists() and (any(dest.rglob("*.fbx")) or any(dest.rglob("*.obj")))):
-                        rc_glb = _convert_dir_to_glb(dest, sname, log_cb=log_cb)
-                        if rc_glb != 0:
-                            rc = rc_glb
-                    if rc != 0:
-                        last_rc = rc
-                return last_rc
-        raise FileNotFoundError(
-            f"Missing {script} (and AnimeStudio.CLI.exe stage fallback unavailable)."
+                    finally:
+                        if hash_file is not None:
+                            hash_file.unlink(missing_ok=True)
+
+                def _do_basescene() -> int:
+                    if _EXPORT_CANCEL.is_set():
+                        return 130
+                    bs_path = cfg.resolve_blk_path(root, bs["blk"])
+                    if bs_path is None:
+                        return 0
+                    _emit(
+                        _safe_log,
+                        f"Exporting {sname} BaseScene ({bs_path.name}, cab={bs.get('cab', '')}) -> {dest / 'BaseScene'}",
+                    )
+                    return export_blk_asset_types(
+                        bs_path,
+                        dest / "BaseScene",
+                        types=map_types,
+                        export_mode="Convert",
+                        log_cb=_safe_log,
+                        map_op="CABMap",
+                        map_name="ZZZ",
+                        diffuse_only=(not export_shaders),
+                        skip_proxies=True,
+                        cab_filter=bs.get("cab", ""),
+                        group_assets="BySource",
+                        skip_animations=True,
+                    )
+
+                def _do_extrascene(idx: int, es: dict) -> int:
+                    if _EXPORT_CANCEL.is_set():
+                        return 130
+                    es_path = cfg.resolve_blk_path(root, es["blk"])
+                    if es_path is None:
+                        return 0
+                    sub_dir = dest / f"ExtraScene_{idx}"
+                    _emit(
+                        _safe_log,
+                        f"Exporting {sname} ExtraScene_{idx} ({es_path.name}, cab={es.get('cab', '')}) -> {sub_dir}",
+                    )
+                    return export_blk_asset_types(
+                        es_path,
+                        sub_dir,
+                        types=map_types,
+                        export_mode="Convert",
+                        log_cb=_safe_log,
+                        map_op="CABMap",
+                        map_name="ZZZ",
+                        diffuse_only=(not export_shaders),
+                        skip_proxies=True,
+                        cab_filter=es.get("cab", ""),
+                        group_assets="BySource",
+                        skip_animations=True,
+                    )
+
+                sub_count = int(has_st) + int(has_bs) + len(extra_scenes)
+                if workers > 1 and len(oz_targets) == 1 and sub_count >= 2:
+                    with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, sub_count)) as subpool:
+                        subfuts = []
+                        if has_st:
+                            subfuts.append(subpool.submit(_do_streaming))
+                        if has_bs:
+                            subfuts.append(subpool.submit(_do_basescene))
+                        for idx, es in enumerate(extra_scenes):
+                            subfuts.append(subpool.submit(_do_extrascene, idx, es))
+                        for sfut in subfuts:
+                            rc_sub = sfut.result()
+                            if rc_sub != 0 and rc == 0:
+                                rc = rc_sub
+                else:
+                    if has_st:
+                        rc_st = _do_streaming()
+                        if rc_st != 0:
+                            rc = rc_st
+                    if has_bs and not _EXPORT_CANCEL.is_set():
+                        rc_bs = _do_basescene()
+                        if rc_bs != 0:
+                            rc = rc_bs
+                    for idx, es in enumerate(extra_scenes):
+                        if _EXPORT_CANCEL.is_set():
+                            return 130
+                        rc_es = _do_extrascene(idx, es)
+                        if rc_es != 0 and rc == 0:
+                            rc = rc_es
+
+                if _EXPORT_CANCEL.is_set():
+                    return 130
+                if rc == 0 or list(dest.rglob("*.fbx")):
+                    rc_glb = _convert_dir_to_glb(dest, sname, log_cb=_safe_log)
+                    if rc_glb != 0:
+                        rc = rc_glb
+                return rc
+
+            last_rc = 0
+            if workers > 1 and len(oz_targets) > 1:
+                with concurrent.futures.ThreadPoolExecutor(max_workers=min(workers, len(oz_targets))) as pool:
+                    futs = [pool.submit(_export_one_oz_map, sname, entry) for sname, entry in oz_targets]
+                    for fut in concurrent.futures.as_completed(futs):
+                        rc_one = fut.result()
+                        if rc_one != 0:
+                            last_rc = rc_one
+            else:
+                for sname, entry in oz_targets:
+                    if _EXPORT_CANCEL.is_set():
+                        return 130
+                    rc_one = _export_one_oz_map(sname, entry)
+                    if rc_one != 0:
+                        last_rc = rc_one
+            return 130 if _EXPORT_CANCEL.is_set() else last_rc
+
+    stages = load_curated_map_index()
+    if cfg.can_run_cli() and stages:
+        files_root = cfg.resolve_files_root(game_root or cfg.GAME_ROOT)
+        blocks_dir = files_root / "Blocks"
+        targets = (
+            [(stage_name, stages[stage_name])]
+            if stage_name and stage_name.lower() != "all" and stage_name in stages
+            else list(stages.items()) if (not stage_name or stage_name.lower() == "all") else []
         )
-    cmd = [sys.executable, str(script), "--workers", str(max(1, workers))]
-    if resume:
-        cmd.append("--resume")
-    if stage_name and stage_name.lower() != "all":
-        cmd.append(stage_name)
-    rc = run_streaming_cmd(cmd, log_cb=log_cb)
-    if rc != 0:
-        return rc
-    if out_dir is not None:
-        out_dir.mkdir(parents=True, exist_ok=True)
-        maps_dir = cfg.FINAL_ROOT / "Maps_Combined"
-        if stage_name and stage_name.lower() != "all":
-            cand = maps_dir / f"{stage_name}_full.glb"
-            if cand.is_file():
-                _emit(log_cb, f"Copying {cand.name} -> {out_dir}")
-                shutil.copy2(cand, out_dir / cand.name)
-        elif maps_dir.exists():
-            for glb in sorted(maps_dir.glob("*_full.glb")):
-                shutil.copy2(glb, out_dir / glb.name)
-            _emit(log_cb, f"Copied all *_full.glb maps to {out_dir}")
-    return 0
+        if targets:
+            base_out = out_dir or (cfg.FINAL_ROOT / "Exports")
+            last_rc = 0
+            for sname, blocks in targets:
+                if _EXPORT_CANCEL.is_set():
+                    return 130
+                resolved = ensure_required_blks(
+                    game_root or cfg.GAME_ROOT,
+                    blocks,
+                    include_deps=True,
+                    log_cb=log_cb,
+                    label=sname,
+                    sync_index=True,
+                )
+                if not resolved:
+                    continue
+                dest = base_out / sname
+                cab_active = _zzz_cab_map_exists()
+                _emit(
+                    log_cb,
+                    f"Exporting map {sname} ({len(resolved)} .blk(s)) via AnimeStudio.CLI "
+                    f"({'CABMap' if cab_active else 'fallback'} mode) -> {dest}",
+                )
+                if cab_active:
+                    map_types = ["GameObject"]
+                    if export_shaders:
+                        map_types.append("Shader")
+                    clean_stage = re.sub(r"^(?:Stage|Env|Scene|Map)_", "", sname)
+                    st_toks = [t.lower() for t in clean_stage.split("_") if len(t) >= 3 and not t.isdigit()]
+                    stage_tokens_str = ",".join(st_toks)
+                    rc = export_blks_batch(
+                        resolved, dest,
+                        types=map_types,
+                        export_mode="Convert",
+                        name_filter="",
+                        log_cb=log_cb,
+                        use_cab_map=True,
+                        diffuse_only=(not export_shaders),
+                        skip_proxies=True,
+                        stage_tokens=stage_tokens_str,
+                    )
+                else:
+                    map_types = ["Mesh", "Texture2D", "GameObject", "Animator", "Material"]
+                    if export_shaders:
+                        map_types.append("Shader")
+                    rc = export_blks_batch(
+                        resolved, dest,
+                        types=map_types,
+                        export_mode="Convert",
+                        name_filter="",
+                        log_cb=log_cb,
+                        use_cab_map=False,
+                    )
+                    _mat_map, mat_blks, mat_texs = resolve_material_textures(dest)
+                    tex_blk_names, tex_pat = load_stage_texture_blocks_for_dir(sname, dest)
+                    all_tex_blks = list(dict.fromkeys(mat_blks + tex_blk_names))[:96]
+                    if all_tex_blks and not _EXPORT_CANCEL.is_set():
+                        seen_names = {p.name for p in resolved}
+                        extra_tex = [
+                            blocks_dir / os.path.basename(b)
+                            for b in all_tex_blks
+                            if os.path.basename(b) not in seen_names and (blocks_dir / os.path.basename(b)).is_file()
+                        ]
+                        if extra_tex:
+                            extra_pat = tex_pat
+                            if mat_texs:
+                                mat_re = "|".join(re.escape(t) for t in mat_texs[:300])
+                                extra_pat = f"(?:{tex_pat})|(?:^(?:{mat_re})$)" if tex_pat else f"^(?:{mat_re})$"
+                            _emit(log_cb, f"Exporting shared map Texture2Ds ({len(extra_tex)} .blk(s), {len(_mat_map)} Material PathIDs resolved) -> {dest}")
+                            export_blks_batch(
+                                extra_tex, dest,
+                                types=["Texture2D"],
+                                export_mode="Convert",
+                                name_filter=extra_pat,
+                                log_cb=log_cb,
+                                use_cab_map=False,
+                            )
+                if _EXPORT_CANCEL.is_set():
+                    return 130
+                if rc == 0 or (dest.exists() and (any(dest.rglob("*.fbx")) or any(dest.rglob("*.obj")))):
+                    rc_glb = _convert_dir_to_glb(dest, sname, log_cb=log_cb)
+                    if rc_glb != 0:
+                        rc = rc_glb
+                if rc != 0:
+                    last_rc = rc
+            return 130 if _EXPORT_CANCEL.is_set() else last_rc
+    if not cfg.can_run_cli():
+        raise FileNotFoundError(
+            "AnimeStudio.CLI.exe or runtime is unavailable. Open Tools & Dependencies (or run `openzenless setup-tools`)."
+        )
+    raise KeyError(f"Map or stage '{stage_name}' not found in OZ index.")
 
 
 def _resolve_unique_blks(game_root: Path, blk_refs: list[str]) -> list[Path]:
@@ -3348,6 +2172,8 @@ def export_audio_pck(
         wems = extract_bnk_wems(raw)
         wav_jobs: list[tuple[Path, Path]] = []
         for wid, wbytes in wems:
+            if _EXPORT_CANCEL.is_set():
+                return 130
             dest, is_map = _resolve_wem_dest(
                 out_dir, lang_hint, source_path.stem, f"{wid}.wem", mapper, False, bank_stem=source_path.stem
             )
@@ -3357,11 +2183,14 @@ def export_audio_pck(
             dest.write_bytes(wbytes)
             if decode_wav:
                 wav_jobs.append((dest, dest.with_suffix(".wav")))
-        _decode_wav_jobs(wav_jobs)
+        if not _EXPORT_CANCEL.is_set():
+            _decode_wav_jobs(wav_jobs)
         _emit(log_cb, f"Extracted {len(wems)} embedded WEM(s) from {source_path.name} (mapped: {mapped_count})")
-        return 0
+        return 130 if _EXPORT_CANCEL.is_set() else 0
 
     for pck in pcks:
+        if _EXPORT_CANCEL.is_set():
+            return 130
         ak = parse_akpk(pck)
         if ak.get("error"):
             _emit(log_cb, f"SKIP {pck.name}: {ak['error']}")
@@ -3372,6 +2201,8 @@ def export_audio_pck(
         pck_bnk_wems = 0
         with pck.open("rb") as src:
             for e in entries:
+                if _EXPORT_CANCEL.is_set():
+                    return 130
                 src.seek(e["offset"])
                 raw = src.read(e["size"])
                 is_bnk = e["name"].lower().endswith(".bnk") or raw[:4] == b"BKHD"
@@ -3401,7 +2232,8 @@ def export_audio_pck(
                 dest.write_bytes(raw)
                 if decode_wav and dest.suffix.lower() == ".wem":
                     wav_jobs.append((dest, dest.with_suffix(".wav")))
-        _decode_wav_jobs(wav_jobs)
+        if not _EXPORT_CANCEL.is_set():
+            _decode_wav_jobs(wav_jobs)
         total += len(entries)
         _emit(
             log_cb,
@@ -3412,7 +2244,7 @@ def export_audio_pck(
         log_cb,
         f"Total audio entries extracted: {total} (+{bnk_wem_count} embedded .bnk WEMs, AnimeWwise mapped: {mapped_count})",
     )
-    return 0
+    return 130 if _EXPORT_CANCEL.is_set() else 0
 
 
 def scan_audio_groups(audio_root: Path, use_wwise_map: bool = True) -> list[dict]:
@@ -3551,18 +2383,17 @@ def export_full_game(
     chars = sorted(load_character_index().keys())
     maps = sorted(load_curated_map_index().keys())
 
-    char_script = cfg.EXTRACTOR_ROOT / "lib" / "extract_character_v2.py"
-    map_script = cfg.EXTRACTOR_ROOT / "lib" / "export_maps_pipeline.py"
     blocks_dir = files_root / "Blocks"
     audio_dir = files_root / "Audio"
     if not audio_dir.exists() and files_root.exists() and any(files_root.rglob("*.pck")):
         audio_dir = files_root
     has_pcks = audio_dir.exists() and any(audio_dir.rglob("*.pck"))
     has_cli = cfg.can_run_cli()
+    can_source_blks = has_cli and (blocks_dir.exists() or cfg.is_auto_cdn_pull_enabled())
 
-    chars_ready = include_chars and bool(chars) and (char_script.is_file() or (has_cli and blocks_dir.exists()))
-    scenes_ready = include_scenes and (map_script.is_file() or (has_cli and blocks_dir.exists() and bool(maps)))
-    fonts_ready = include_fonts and blocks_dir.exists() and has_cli
+    chars_ready = include_chars and bool(chars) and can_source_blks
+    scenes_ready = include_scenes and bool(maps) and can_source_blks
+    fonts_ready = include_fonts and can_source_blks
     audio_ready = include_audio and has_pcks
 
     def _status_str(enabled: bool, ready: bool, detail: str, missing_reason: str) -> str:
@@ -3570,23 +2401,27 @@ def export_full_game(
             return "SKIPPED"
         return f"{detail} (READY)" if ready else f"{detail} (UNAVAILABLE: {missing_reason})"
 
-    char_reason = (
-        f"missing {char_script.name}" if chars else "character_index_lean.json not found in Extractor/data/asset_map"
+    cli_or_blk_reason = (
+        "missing AnimeStudio.CLI.exe or runtime"
+        if not has_cli
+        else "no local Blocks/ directory and On-Demand CDN pull disabled"
     )
-    font_reason = "missing Blocks/" if not blocks_dir.exists() else "missing AnimeStudio.CLI.exe or runtime"
+    char_reason = "no character index found" if not chars else cli_or_blk_reason
+    map_reason = "no curated maps found in index" if not maps else cli_or_blk_reason
+    font_reason = cli_or_blk_reason
 
     _emit(log_cb, "=== OpenZenless Full Export Plan ===")
-    _emit(log_cb, f"Game Root   : {files_root} ({'OK' if files_root.exists() else 'MISSING'})")
+    _emit(log_cb, f"Game Root   : {files_root} ({'OK' if files_root.exists() else 'CDN / Virtual'})")
     _emit(log_cb, f"Output Root : {out_dir}")
     _emit(log_cb, f"Characters  : {_status_str(include_chars, chars_ready, f'{len(chars)} (GLB={convert_glb})', char_reason)}")
-    _emit(log_cb, f"Curated Maps: {_status_str(include_scenes, scenes_ready, f'{len(maps)}', f'missing {map_script.name}')}")
+    _emit(log_cb, f"Curated Maps: {_status_str(include_scenes, scenes_ready, f'{len(maps)}', map_reason)}")
     _emit(log_cb, f"Fonts       : {_status_str(include_fonts, fonts_ready, 'Blocks/*.blk', font_reason)}")
     _emit(log_cb, f"Audio (.pck): {_status_str(include_audio, audio_ready, f'AnimeWwise={use_wwise_map}, WAV={decode_wav}', 'no .pck files found')}")
     if dry_run:
         _emit(log_cb, "[DRY RUN] No files were modified.")
         return 0
 
-    if not files_root.exists():
+    if not files_root.exists() and not cfg.is_auto_cdn_pull_enabled():
         _emit(log_cb, f"[ERROR] Game root does not exist: {files_root}")
         return 1
 
@@ -3600,12 +2435,16 @@ def export_full_game(
         else:
             ran_any = True
             for idx, ch in enumerate(chars, 1):
+                if _EXPORT_CANCEL.is_set():
+                    return 130
                 _emit(log_cb, f"[{idx}/{len(chars)}] Exporting character {ch}...")
                 try:
                     rc = export_character_full(
                         ch, out_dir=out_dir / "Characters", convert_glb=convert_glb, log_cb=log_cb,
                         game_root=game_root, export_shaders=export_shaders,
                     )
+                    if rc == 130 or _EXPORT_CANCEL.is_set():
+                        return 130
                     if rc != 0:
                         had_errors = True
                         _emit(log_cb, f"[WARN] Character {ch} exited with code {rc}")
@@ -3613,9 +2452,9 @@ def export_full_game(
                     had_errors = True
                     _emit(log_cb, f"[ERROR] Character {ch} failed: {exc}")
 
-    if include_scenes:
+    if include_scenes and not _EXPORT_CANCEL.is_set():
         if not scenes_ready:
-            _emit(log_cb, f"[SKIP] Curated Maps: missing {map_script}")
+            _emit(log_cb, f"[SKIP] Curated Maps: {map_reason}")
         else:
             ran_any = True
             _emit(log_cb, "Exporting curated maps...")
@@ -3624,6 +2463,8 @@ def export_full_game(
                     "all", resume=True, workers=1, out_dir=out_dir / "Maps_Combined",
                     log_cb=log_cb, game_root=game_root, export_shaders=export_shaders,
                 )
+                if rc == 130 or _EXPORT_CANCEL.is_set():
+                    return 130
                 if rc != 0:
                     had_errors = True
                     _emit(log_cb, f"[WARN] Curated Maps exited with code {rc}")
@@ -3631,7 +2472,7 @@ def export_full_game(
                 had_errors = True
                 _emit(log_cb, f"[ERROR] Curated Maps failed: {exc}")
 
-    if include_fonts:
+    if include_fonts and not _EXPORT_CANCEL.is_set():
         if not fonts_ready:
             _emit(log_cb, f"[SKIP] Fonts: {font_reason}")
         else:
@@ -3639,6 +2480,8 @@ def export_full_game(
             _emit(log_cb, "Exporting all Fonts...")
             try:
                 rc = export_fonts(game_root, out_dir / "Fonts", log_cb=log_cb)
+                if rc == 130 or _EXPORT_CANCEL.is_set():
+                    return 130
                 if rc != 0:
                     had_errors = True
                     _emit(log_cb, f"[WARN] Fonts export exited with code {rc}")
@@ -3646,7 +2489,7 @@ def export_full_game(
                 had_errors = True
                 _emit(log_cb, f"[ERROR] Fonts export failed: {exc}")
 
-    if include_audio:
+    if include_audio and not _EXPORT_CANCEL.is_set():
         if not audio_ready:
             _emit(log_cb, f"[SKIP] Audio: no .pck files found under {files_root}")
         else:
@@ -3657,19 +2500,18 @@ def export_full_game(
                     audio_dir, out_dir / "Audio",
                     use_wwise_map=use_wwise_map, decode_wav=decode_wav, log_cb=log_cb,
                 )
+                if rc == 130 or _EXPORT_CANCEL.is_set():
+                    return 130
                 if rc != 0:
                     had_errors = True
             except Exception as exc:
                 had_errors = True
                 _emit(log_cb, f"[ERROR] Audio export failed: {exc}")
 
-    for lib_name in ("build_character_catalog.py", "build_viewer_data.py"):
-        lib_script = cfg.EXTRACTOR_ROOT / "lib" / lib_name
-        if lib_script.exists():
-            run_streaming_cmd([sys.executable, str(lib_script)], log_cb=log_cb)
-
+    if _EXPORT_CANCEL.is_set():
+        return 130
     if not ran_any:
-        _emit(log_cb, "=== Full Export Finished (no stages were runnable with current Game/Extractor roots) ===")
+        _emit(log_cb, "=== Full Export Finished (no stages were runnable with current source/tool configuration) ===")
         return 1
     _emit(log_cb, f"=== Full Export Complete{' (with warnings/errors)' if had_errors else ''} ===")
     return 1 if had_errors else 0

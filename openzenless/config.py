@@ -4,6 +4,7 @@ from __future__ import annotations
 import ctypes
 import gc
 import json
+import logging
 import os
 import shutil
 import subprocess
@@ -274,6 +275,32 @@ ANIMEWWISE_DIR = EXTRACTOR_ROOT / "tools" / "AnimeWwise"
 NAP_MAP_FILE = ANIMEWWISE_DIR / "maps" / "nap.map"
 VGMSTREAM_CLI = TOOLS_DIR / "vgmstream" / ("vgmstream-cli.exe" if is_windows() else "vgmstream-cli")
 DOC_FILE = APP_DIR / "README.md"
+CHARACTER_NAMES_FILE = CONFIG_DIR / "character_names.json"
+
+
+def http_user_agent() -> str:
+    """Return a consistent OpenZenless HTTP User-Agent matching the package version."""
+    from . import __version__
+
+    return f"OpenZenless/{__version__}"
+
+
+_LOGGER_CONFIGURED = False
+
+
+def get_logger(name: str = "openzenless") -> logging.Logger:
+    """Return a scoped logger; enable verbose output with `OPENZENLESS_DEBUG=1`."""
+    global _LOGGER_CONFIGURED
+    root_log = logging.getLogger("openzenless")
+    if not _LOGGER_CONFIGURED:
+        _LOGGER_CONFIGURED = True
+        dbg = os.environ.get("OPENZENLESS_DEBUG", "").strip().lower() in ("1", "true", "yes")
+        root_log.setLevel(logging.DEBUG if dbg else logging.WARNING)
+        if not root_log.handlers:
+            handler = logging.StreamHandler()
+            handler.setFormatter(logging.Formatter("[%(levelname)s] %(name)s: %(message)s"))
+            root_log.addHandler(handler)
+    return logging.getLogger(name)
 
 
 def _first_existing_exe(

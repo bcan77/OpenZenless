@@ -1,0 +1,88 @@
+"""Unit tests for HoYoverse Sophon protobuf helpers, path safety, and ADB parsing."""
+from __future__ import annotations
+
+import tempfile
+import unittest
+from pathlib import Path
+
+from openzenless import adb_import, cdn_downloader
+
+
+def _varint(val: int) -> bytes:
+    out = bytearray()
+    while True:
+        b = val & 0x7F
+        val >>= 7
+        if val:
+            out.append(b | 0x80)
+        else:
+            out.append(b)
+            break
+    return bytes(out)
+
+
+def _ld(field_num: int, payload: bytes) -> bytes:
+    return _varint((field_num << 3) | 2) + _varint(len(payload)) + payload
+
+
+def _vi_field(field_num: int, val: int) -> bytes:
+    return _varint((field_num << 3) | 0) + _varint(val)
+
+
+class TestCdnAndAdb(unittest.TestCase):
+    def test_sophon_manifest_decode(self):
+        chunk = (
+            _ld(1, b"chunk_001")
+            + _ld(2, b"deadbeef")
+            + _vi_field(3, 128)
+            + _vi_field(4, 64)
+            + _vi_field(5, 256)
+            + _ld(7, b"cafebabe")
+        )
+        asset_blk = (
+            _ld(1, b"ZenlessZoneZero_Data/StreamingAssets/Blocks/12345.blk")
+            + _ld(2, chunk)
+            + _vi_field(3, 0)
+            + _vi_field(4, 256)
+            + _ld(5, b"deadbeef")
+        )
+        dir_entry = _ld(1, b"ZenlessZoneZero_Data/StreamingAssets/Blocks") + _vi_field(3, 64)
+        manifest = _ld(1, asset_blk) + _ld(1, dir_entry)
+
+        decoded = cdn_downloader._decode_sophon_manifest(manifest)
+        self.assertEqual(len(decoded), 1)
+        self.assertEqual(decoded[0].name, "ZenlessZoneZero_Data/StreamingAssets/Blocks/12345.blk")
+        self.assertEqual(decoded[0].size, 256)
+        self.assertEqual(len(decoded[0].chunks), 1)
+        self.assertEqual(decoded[0].chunks[0].offset, 128)
+        self.assertEqual(decoded[0].chunks[0].compressed_size, 64)
+
+    def test_sanitize_rel_path_blocks_traversal(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            self.assertIsNone(cdn_downloader._sanitize_rel_path(root, "../../etc/passwd"))
+            self.assertIsNone(cdn_downloader._sanitize_rel_path(root, "../outside.blk"))
+            safe = cdn_downloader._sanitize_rel_path(root, "ZenlessZoneZero_Data/StreamingAssets/Blocks/123.blk")
+            self.assertIsNotNone(safe)
+            assert safe is not None
+            self.assertEqual(safe.name, "123.blk")
+
+    def test_parse_adb_devices_output(self):
+        sample = "\n".join([
+            "List of devices attached",
+            "* daemon started successfully",
+            "R5CR90XXXX device usb:1-2 product:b0qxxx model:SM_S908B device:b0q",
+            "192.168.1.42:5555 offline transport_id:4",
+            "ABCDEF1234 no permissions (verify udev rules)",
+        ])
+        parsed = adb_import.parse_adb_devices_output(sample)
+        self.assertEqual(len(parsed), 3)
+        self.assertEqual(parsed[0]["serial"], "R5CR90XXXX")
+        self.assertEqual(parsed[0]["state"], "device")
+        self.assertEqual(parsed[0]["model"], "SM_S908B")
+        self.assertEqual(parsed[1]["state"], "offline")
+        self.assertEqual(parsed[2]["state"], "no_permissions")
+
+
+if __name__ == "__main__":
+    unittest.main()

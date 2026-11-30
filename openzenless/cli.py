@@ -7,7 +7,7 @@ import os
 import sys
 from pathlib import Path
 
-from . import config as cfg
+from . import __version__, config as cfg
 cfg.configure_gpu_env()
 from .adb_import import (
     detect_remote_files_dir,
@@ -67,6 +67,7 @@ def build_parser() -> argparse.ArgumentParser:
         prog="openzenless",
         description="OpenZenless — OpenIV-style ZZZ proprietary file viewer & batch exporter.",
     )
+    p.add_argument("-V", "--version", action="version", version=f"OpenZenless {__version__}")
     sub = p.add_subparsers(dest="cmd")
 
     p_gui = sub.add_parser("gui", help="Launch the PySide6 desktop GUI (default)")

@@ -9,25 +9,23 @@ import sys
 import threading
 from pathlib import Path
 
-from . import config as cfg
+from . import __version__, catalog, cdn_downloader, config as cfg, portraits
 from .adb_import import (
     adb_connect_wireless,
     detect_remote_files_dir,
     detect_zzz_package,
-    ensure_adb_available,
     find_adb,
     list_adb_devices,
     pull_from_phone,
 )
-from . import catalog
-from . import cdn_downloader
 from .cdn_downloader import (
     DOWNLOAD_PROFILES,
     REGIONS,
     VOICE_LANGS,
 )
-from .containers import detect_magic, extract_bnk_wems, format_hex_dump, human_size, parse_akpk, parse_bnk, scan_blk_json
+from .containers import detect_magic, format_hex_dump, human_size, parse_akpk, parse_bnk, scan_blk_json
 from .exporters import (
+    cancel_active_exports,
     collect_entry_required_blks,
     collect_map_required_blks,
     export_audio_entries,
@@ -45,6 +43,7 @@ from .exporters import (
     export_spine_rig,
     export_texture_section,
     export_ui_sprite_group,
+    reset_export_cancel,
     scan_audio_groups,
 )
 from .indexer import (
@@ -54,13 +53,14 @@ from .indexer import (
     invalidate_index_cache,
     load_character_index,
     load_character_names,
+    load_curated_map_index,
     load_oz_character_index,
     load_oz_entities_index,
     load_oz_map_index,
     load_oz_media_index,
-    load_curated_map_index,
     load_stage_index,
     load_texture_sections,
+    validate_and_repair_indexes,
 )
 from .tools import (
     ensure_adb,
@@ -78,15 +78,15 @@ except Exception as _viewer_exc:
 
 
 def launch_gui(root_path: Path):
-    from PySide6.QtCore import Qt, QThread, Signal, QSize
-    from PySide6.QtGui import QColor, QFont, QGuiApplication, QIcon, QKeySequence, QPixmap, QShortcut
+    from PySide6.QtCore import QObject, QSize, Qt, QThread, Signal
+    from PySide6.QtGui import QAction, QColor, QFont, QGuiApplication, QIcon, QKeySequence, QPainter, QPainterPath, QPixmap, QShortcut
     from PySide6.QtWidgets import (
         QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QFileDialog, QFormLayout,
         QFrame, QGridLayout, QGroupBox, QHBoxLayout, QHeaderView, QLabel, QLineEdit,
-        QListWidget, QListWidgetItem, QMainWindow, QMessageBox, QPlainTextEdit,
+        QListWidget, QListWidgetItem, QMainWindow, QMenu, QMessageBox, QPlainTextEdit,
         QProgressBar, QPushButton, QSizePolicy, QSpinBox, QSplitter, QStackedWidget,
         QStatusBar, QTableWidget, QTableWidgetItem, QTabWidget, QTextBrowser,
-        QToolBar, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
+        QToolButton, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
     )
 
     def _fit_to_screen(widget, pref_w: int, pref_h: int):
@@ -113,33 +113,128 @@ def launch_gui(root_path: Path):
             _detached_threads.append(th)
             th.finished.connect(lambda t=th: _detached_threads.remove(t) if t in _detached_threads else None)
 
+    class _PortraitSignals(QObject):
+        catalog_ready = Signal(object)
+        image_ready = Signal(str, str)
+
+    def _esc(val: object) -> str:
+        return str(val or "").replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+    def _make_circle_pixmap(pix: QPixmap, size: int, ring_color: str = "#f59e0b", fill_bg: str = "#111622") -> QPixmap:
+        out = QPixmap(size, size)
+        out.fill(Qt.transparent)
+        p = QPainter(out)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        p.setRenderHint(QPainter.SmoothPixmapTransform, True)
+        margin = 1.5
+        rect_f = float(size) - 2.0 * margin
+        clip_path = QPainterPath()
+        clip_path.addEllipse(margin, margin, rect_f, rect_f)
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor(fill_bg))
+        p.drawPath(clip_path)
+        if not pix.isNull():
+            scaled = pix.scaled(size, size, Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation)
+            sx = max(0, (scaled.width() - size) // 2)
+            sy = max(0, (scaled.height() - size) // 2)
+            p.save()
+            p.setClipPath(clip_path)
+            p.drawPixmap(0, 0, scaled, sx, sy, size, size)
+            p.restore()
+        pen = p.pen()
+        c = QColor(ring_color)
+        pen.setColor(c if c.isValid() else QColor("#f59e0b"))
+        pen.setWidthF(1.75)
+        p.setPen(pen)
+        p.setBrush(Qt.NoBrush)
+        p.drawEllipse(2, 2, size - 4, size - 4)
+        p.end()
+        return out
+
+    def _make_fallback_avatar(label: str, size: int, accent: str = "#f59e0b") -> QPixmap:
+        words = [w for w in str(label or "?").replace("_", " ").replace("-", " ").split() if w and w[0].isalnum()]
+        if len(words) >= 2:
+            mono = (words[0][0] + words[1][0]).upper()
+        elif words:
+            mono = words[0][:2].upper()
+        else:
+            mono = "?"
+        out = QPixmap(size, size)
+        out.fill(Qt.transparent)
+        p = QPainter(out)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        bg_c = QColor(accent)
+        if not bg_c.isValid():
+            bg_c = QColor("#f59e0b")
+        dark_fill = QColor(bg_c)
+        dark_fill.setAlpha(42)
+        p.setBrush(dark_fill)
+        pen = p.pen()
+        pen.setColor(bg_c)
+        pen.setWidthF(1.75)
+        p.setPen(pen)
+        p.drawEllipse(2, 2, size - 4, size - 4)
+        p.setFont(QFont("Inter, Segoe UI, sans-serif", max(8, int(size * 0.34)), QFont.Bold))
+        p.setPen(bg_c.lighter(135))
+        p.drawText(out.rect(), Qt.AlignCenter, mono)
+        p.end()
+        return out
+
     DARK_QSS = """
     QMainWindow, QWidget, QDialog {
-        background-color: #0f1117; color: #e5e9f0;
+        background-color: #0d1017; color: #e5e9f0;
         font-family: "Inter", "Segoe UI", "Noto Sans", sans-serif; font-size: 12px;
     }
     QLabel { background: transparent; color: #e5e9f0; }
     #headerBanner {
-        background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #141824, stop:1 #1b2130);
-        border-bottom: 1px solid #283044;
+        background-color: #131722;
+        border-bottom: 1px solid #22293a;
     }
-    QPushButton#versionPill {
-        background-color: #1e2536; border: 1px solid #2e3850; border-radius: 13px;
-        padding: 4px 12px; color: #93c5fd; font-size: 11px; font-weight: 600;
+    QFrame#modeTabs {
+        background-color: #0a0d13;
+        border: 1px solid #232b3e;
+        border-radius: 9px;
+        padding: 2px;
     }
-    QPushButton#versionPill:hover { border-color: #f59e0b; color: #fde68a; }
     QPushButton#modeBtn {
-        background-color: #171c28; border: 1px solid #2b3344; border-radius: 6px;
-        padding: 5px 14px; color: #94a3b8; font-weight: 600;
+        background-color: transparent; border: none; border-radius: 7px;
+        padding: 5px 15px; color: #94a3b8; font-weight: 600; font-size: 12px;
     }
+    QPushButton#modeBtn:hover { color: #e2e8f0; background-color: #161c2a; }
     QPushButton#modeBtn:checked {
-        background-color: #26354d; border-color: #38bdf8; color: #ffffff;
+        background-color: #223049; color: #ffffff;
     }
-    QToolBar {
-        background-color: #151923; border-bottom: 1px solid #252b3b; spacing: 8px; padding: 6px 10px;
+    QToolButton#menuBtn {
+        background-color: #1b2232; border: 1px solid #2b3449; border-radius: 7px;
+        padding: 4px 10px; color: #cbd5e1; font-weight: 700; font-size: 14px;
+    }
+    QToolButton#menuBtn:hover { background-color: #252f44; border-color: #f59e0b; color: #ffffff; }
+    QToolButton#menuBtn::menu-indicator { image: none; width: 0px; }
+    QMenu {
+        background-color: #151a26; border: 1px solid #2c364d; border-radius: 8px;
+        padding: 5px; color: #e5e9f0;
+    }
+    QMenu::item { padding: 6px 20px 6px 12px; border-radius: 5px; }
+    QMenu::item:selected { background-color: #26354d; color: #ffffff; }
+    QMenu::separator { height: 1px; background: #242c3f; margin: 4px 8px; }
+    QMenu::indicator {
+        width: 13px; height: 13px; border-radius: 3px;
+        border: 1px solid #475569; background-color: #090c12;
+        margin-left: 6px;
+    }
+    QMenu::indicator:checked {
+        background-color: #f59e0b; border-color: #fbbf24;
+    }
+    QPushButton#statusPill {
+        background-color: #192030; border: 1px solid #283248; border-radius: 9px;
+        padding: 2px 10px; color: #cbd5e1; font-size: 11px; font-weight: 600;
+    }
+    QPushButton#statusPill:hover { border-color: #f59e0b; color: #fde68a; background-color: #212a3e; }
+    QLabel#statusVerLbl {
+        color: #64748b; font-size: 11px; padding: 0 4px;
     }
     QLineEdit, QComboBox, QSpinBox {
-        background-color: #0b0d12; border: 1px solid #2b3344; border-radius: 6px;
+        background-color: #090c12; border: 1px solid #262f42; border-radius: 6px;
         padding: 5px 10px; color: #e5e9f0; min-height: 20px;
     }
     QLineEdit:focus, QComboBox:focus, QSpinBox:focus { border-color: #f59e0b; }
@@ -155,7 +250,7 @@ def launch_gui(root_path: Path):
     QCheckBox:disabled { color: #5b6478; }
     QCheckBox::indicator {
         width: 15px; height: 15px; border-radius: 4px;
-        border: 1px solid #475569; background-color: #0b0d12;
+        border: 1px solid #475569; background-color: #090c12;
     }
     QCheckBox::indicator:hover { border-color: #f59e0b; }
     QCheckBox::indicator:checked {
@@ -165,18 +260,32 @@ def launch_gui(root_path: Path):
         border-color: #222736; background-color: #141822;
     }
     QPushButton {
-        background-color: #1e2433; border: 1px solid #323b50; border-radius: 6px;
-        padding: 6px 12px; color: #e5e9f0; font-weight: 500;
+        background-color: #1a2130; border: 1px solid #2c364c; border-radius: 7px;
+        padding: 5px 12px; color: #e5e9f0; font-weight: 500;
     }
-    QPushButton:hover { background-color: #283044; border-color: #f59e0b; }
-    QPushButton:pressed { background-color: #161b26; }
-    QPushButton:disabled { color: #5b6478; background-color: #141822; border-color: #222736; }
+    QPushButton:hover { background-color: #242d42; border-color: #f59e0b; }
+    QPushButton:pressed { background-color: #141925; }
+    QPushButton#viewerBtn { padding: 4px 8px; font-size: 11px; }
+    QToolButton#sceneMenuBtn {
+        background-color: #1a2130; border: 1px solid #2c364c; border-radius: 7px;
+        padding: 4px 9px; color: #cbd5e1; font-size: 11px; font-weight: 600;
+    }
+    QToolButton#sceneMenuBtn:hover { background-color: #242d42; border-color: #f59e0b; color: #ffffff; }
+    QToolButton#sceneMenuBtn::menu-indicator { image: none; width: 0px; }
+    QPushButton:checked {
+        background-color: #2c2212; border: 1px solid #f59e0b;
+        color: #fde68a; font-weight: 700;
+    }
+    QPushButton:checked:hover {
+        background-color: #3a2c16; border-color: #fbbf24; color: #ffffff;
+    }
+    QPushButton:disabled { color: #5b6478; background-color: #131722; border-color: #1f2534; }
     QPushButton#primaryBtn {
         background-color: #f59e0b; border: 1px solid #fbbf24; color: #0f1117; font-weight: 700;
     }
     QPushButton#primaryBtn:hover { background-color: #fbbf24; }
     QGroupBox {
-        border: 1px solid #262d3d; border-radius: 6px; margin-top: 8px; padding-top: 10px;
+        border: 1px solid #232b3e; border-radius: 7px; margin-top: 8px; padding-top: 10px;
         font-weight: 600; color: #9ca3af;
     }
     QGroupBox::title { subcontrol-origin: margin; left: 10px; padding: 0 4px; }
@@ -184,27 +293,44 @@ def launch_gui(root_path: Path):
         background-color: #131722; border: 1px solid #262e42; border-radius: 8px;
     }
     QFrame#sourceCard:hover { border-color: #f59e0b; }
-    QTreeWidget, QListWidget, QTableWidget, QPlainTextEdit, QTextBrowser {
-        background-color: #0d1016; border: 1px solid #222836; border-radius: 6px;
-        alternate-background-color: #12161f; gridline-color: #1c2230;
-        selection-background-color: #26354d; selection-color: #ffffff;
+    QFrame#detailHero {
+        background-color: #131824; border: 1px solid #253047; border-radius: 10px;
     }
+    QFrame#statCard {
+        background-color: #111622; border: 1px solid #1f2739; border-radius: 8px;
+    }
+    QLabel#badgePill {
+        border-radius: 5px; padding: 2px 7px; font-size: 10px; font-weight: 700;
+    }
+    QTreeWidget, QListWidget, QTableWidget, QPlainTextEdit, QTextBrowser {
+        background-color: #0a0d13; border: 1px solid #1f2636; border-radius: 7px;
+        alternate-background-color: #10141d; gridline-color: #1a202e;
+        selection-background-color: #24334d; selection-color: #ffffff;
+    }
+    QListWidget::item, QTreeWidget::item { padding: 3px 4px; }
     QHeaderView::section {
-        background-color: #171c28; color: #94a3b8; border: none;
-        border-right: 1px solid #222836; border-bottom: 1px solid #222836;
+        background-color: #151a26; color: #94a3b8; border: none;
+        border-right: 1px solid #1f2636; border-bottom: 1px solid #1f2636;
         padding: 6px 10px; font-weight: 600;
     }
-    QTabWidget::pane { border: 1px solid #222836; border-radius: 6px; background-color: #0d1016; }
+    QTabWidget::pane { border: 1px solid #1f2636; border-radius: 7px; background-color: #0a0d13; }
     QTabBar::tab {
-        background-color: #151923; color: #94a3b8; padding: 7px 14px;
-        border: 1px solid #222836; border-bottom: none; border-top-left-radius: 6px; border-top-right-radius: 6px;
+        background-color: #131722; color: #94a3b8; padding: 7px 14px;
+        border: 1px solid #1f2636; border-bottom: none; border-top-left-radius: 7px; border-top-right-radius: 7px;
         margin-right: 2px;
     }
-    QTabBar::tab:selected { background-color: #0d1016; color: #f59e0b; font-weight: 600; }
-    QStatusBar { background-color: #141822; border-top: 1px solid #252b3b; color: #94a3b8; }
-    QScrollBar:vertical { background: #0d1016; width: 10px; border-radius: 5px; }
-    QScrollBar::handle:vertical { background: #2b3344; border-radius: 5px; min-height: 24px; }
+    QTabBar::tab:selected { background-color: #0a0d13; color: #f59e0b; font-weight: 600; }
+    QStatusBar {
+        background-color: #111520; border-top: 1px solid #22293a; color: #94a3b8;
+        padding: 2px 6px; font-size: 11px;
+    }
+    QStatusBar::item { border: none; }
+    QScrollBar:vertical { background: #0a0d13; width: 9px; border-radius: 4px; }
+    QScrollBar::handle:vertical { background: #293246; border-radius: 4px; min-height: 24px; }
     QScrollBar::handle:vertical:hover { background: #475569; }
+    QScrollBar:horizontal { background: #0a0d13; height: 9px; border-radius: 4px; }
+    QScrollBar::handle:horizontal { background: #293246; border-radius: 4px; min-width: 24px; }
+    QScrollBar::handle:horizontal:hover { background: #475569; }
     """
 
     class BlkInspectWorker(QThread):
@@ -421,7 +547,8 @@ def launch_gui(root_path: Path):
             self.btn_setup_tools = QPushButton("Tools & Auto-Install...")
             self.btn_setup_tools.setToolTip("Inspect and auto-install AnimeStudio.CLI, Wine, .NET 9, ADB, vgmstream & Blender")
             self.btn_setup_tools.clicked.connect(self._setup_tools)
-            self.btn_locate_ext = QPushButton("Locate Output/Extractor...")
+            self.btn_locate_ext = QPushButton("Output Folder...")
+            self.btn_locate_ext.setToolTip("Choose default export output folder scanned by 3D Viewer & catalog")
             self.btn_locate_ext.clicked.connect(self._locate_extractor)
             tool_bar.addWidget(self.tool_status_lbl, 1)
             tool_bar.addWidget(self.btn_setup_tools)
@@ -477,7 +604,7 @@ def launch_gui(root_path: Path):
             opts_lay.setHorizontalSpacing(14)
             opts_lay.setVerticalSpacing(8)
             self.chk_glb = QCheckBox("Convert Character to GLB + Facial Morphs (Blender)")
-            self.chk_shaders = QCheckBox("Export Shaders & Materials")
+            self.chk_shaders = QCheckBox("Export Shaders && Materials")
             self.chk_extract_bnk = QCheckBox("Extract embedded .bnk SoundBanks")
             self.chk_extract_bnk.setChecked(True)
             self.chk_resume = QCheckBox("Resume Map Checkpoints")
@@ -536,9 +663,13 @@ def launch_gui(root_path: Path):
             self.btn_run = QPushButton("Run Export")
             self.btn_run.setObjectName("primaryBtn")
             self.btn_run.clicked.connect(self._start_export)
+            self.btn_cancel = QPushButton("Cancel")
+            self.btn_cancel.setEnabled(False)
+            self.btn_cancel.clicked.connect(self._cancel_export)
             self.btn_close = QPushButton("Close")
             self.btn_close.clicked.connect(self._safe_close)
             btns.addStretch()
+            btns.addWidget(self.btn_cancel)
             btns.addWidget(self.btn_run)
             btns.addWidget(self.btn_close)
             lay.addLayout(btns)
@@ -570,7 +701,7 @@ def launch_gui(root_path: Path):
 
         def _locate_extractor(self):
             d = QFileDialog.getExistingDirectory(
-                self, "Select FinalOutput or Extractor Folder", str(cfg.FINAL_ROOT)
+                self, "Select Export Output Folder", str(cfg.FINAL_ROOT)
             )
             if d:
                 self.parent_win.apply_output_root(Path(d))
@@ -630,20 +761,23 @@ def launch_gui(root_path: Path):
             if scope in ("character", "animations"):
                 self.target_combo.addItems(chars)
                 if not chars and self.target_combo.lineEdit():
-                    self.target_combo.lineEdit().setPlaceholderText("No characters mapped yet — check Game/Extractor root")
+                    self.target_combo.lineEdit().setPlaceholderText("No characters mapped yet — configure Game Source or Rebuild Asset Map")
             elif scope == "monster":
                 self.target_combo.addItems(sorted((ents.get("monsters") or {}).keys()))
             elif scope == "npc":
                 self.target_combo.addItems(sorted((ents.get("npcs") or {}).keys()))
             elif scope == "weapon":
-                self.target_combo.addItems(sorted({**(ents.get("weapons") or {}), **(ents.get("props") or {})}.keys()))
+                w_classified = catalog.classify_weapons_props(ents.get("weapons") or {}, ents.get("props") or {})
+                for eid, info in w_classified.items():
+                    lbl = f"{info['display']} ({eid})" if eid.startswith("Weapon_") else eid
+                    self.target_combo.addItem(lbl, eid)
             elif scope == "map":
                 self.target_combo.addItem("all")
                 self.target_combo.addItems(curated_maps)
             elif scope == "stage":
                 self.target_combo.addItems(stages)
                 if not stages and self.target_combo.lineEdit():
-                    self.target_combo.lineEdit().setPlaceholderText("No stages mapped yet — check Game/Extractor root")
+                    self.target_combo.lineEdit().setPlaceholderText("No stages mapped yet — configure Game Source or Rebuild Asset Map")
             elif scope == "sprites":
                 self.target_combo.addItems(list((media.get("ui_sprites") or {}).keys()))
             elif scope == "spine":
@@ -673,11 +807,25 @@ def launch_gui(root_path: Path):
             for chk in (self.chk_inc_chars, self.chk_inc_scenes, self.chk_inc_fonts, self.chk_inc_audio):
                 chk.setEnabled(scope == "full")
 
+        def _cancel_export(self):
+            if self.worker is not None and self.worker.isRunning():
+                self.btn_cancel.setEnabled(False)
+                self.log_box.appendPlainText("\n[Cancelling export...]")
+                cancel_active_exports()
+
         def _start_export(self):
             if self.worker is not None and self.worker.isRunning():
                 return
             scope = self.scope_combo.currentData()
-            target = self.target_combo.currentText().strip()
+            raw_txt = self.target_combo.currentText().strip()
+            cur_idx = self.target_combo.currentIndex()
+            if cur_idx >= 0 and raw_txt == self.target_combo.itemText(cur_idx) and self.target_combo.itemData(cur_idx):
+                target = str(self.target_combo.itemData(cur_idx))
+            elif raw_txt.endswith(")") and "(" in raw_txt:
+                cand_id = raw_txt.rsplit("(", 1)[-1][:-1].strip()
+                target = cand_id if cand_id.startswith("Weapon_") else raw_txt
+            else:
+                target = raw_txt
             src_text = self.source_edit.text().strip()
             src = Path(src_text) if src_text else Path(".")
             out_text = self.out_edit.text().strip()
@@ -713,8 +861,10 @@ def launch_gui(root_path: Path):
             mode = self.mode_combo.currentText()
             flt = self.filter_edit.text().strip()
 
+            reset_export_cancel()
             self.log_box.clear()
             self.btn_run.setEnabled(False)
+            self.btn_cancel.setEnabled(True)
 
             def task(cb):
                 if scope == "character":
@@ -757,6 +907,7 @@ def launch_gui(root_path: Path):
 
         def _on_done(self, rc: int):
             self.btn_run.setEnabled(True)
+            self.btn_cancel.setEnabled(False)
             self.log_box.appendPlainText(f"\n[Finished with exit code {rc}]")
             if rc == 0:
                 self.parent_win.curated_maps = load_curated_map_index()
@@ -765,6 +916,7 @@ def launch_gui(root_path: Path):
 
         def _on_err(self, msg: str):
             self.btn_run.setEnabled(True)
+            self.btn_cancel.setEnabled(False)
             self.log_box.appendPlainText(f"\n[ERROR] {msg}")
             QMessageBox.warning(self, "Export Error", msg)
 
@@ -1721,44 +1873,60 @@ def launch_gui(root_path: Path):
         def __init__(self, initial_root: Path, parent=None):
             super().__init__(parent)
             self.setWindowTitle("OpenZenless — Game Data Source Manager")
-            _fit_to_screen(self, 800, 540)
+            _fit_to_screen(self, 680, 500)
             self.selected_root = initial_root
 
             lay = QVBoxLayout(self)
             lay.setContentsMargins(18, 16, 18, 16)
-            lay.setSpacing(10)
+            lay.setSpacing(12)
 
-            title = QLabel("Game Data Source Manager")
+            hdr_row = QHBoxLayout()
+            hdr_row.setSpacing(8)
+            title = QLabel("Game Sources")
             title.setStyleSheet("font-size: 16px; font-weight: 700; color: #f59e0b;")
-            lay.addWidget(title)
-
-            desc = QLabel(
-                "Pick any of the 4 supported ways to load ZZZ assets: zero-install On-Demand CDN streaming, "
-                "an existing local PC/Android build, bulk HoYoverse CDN download, or Android ADB pull."
-            )
-            desc.setWordWrap(True)
-            desc.setStyleSheet("color: #94a3b8;")
-            lay.addWidget(desc)
-
-            ws_box = QGroupBox("Active Workspace & On-Demand CDN Settings")
-            ws_lay = QVBoxLayout(ws_box)
-            ws_lay.setSpacing(8)
+            hdr_row.addWidget(title)
+            hdr_row.addStretch()
 
             detected = cfg.scan_existing_game_installs()
+            self.detected_combo = None
+            self.btn_source_menu = QToolButton()
+            self.btn_source_menu.setObjectName("menuBtn")
+            self.btn_source_menu.setText("☰")
+            self.btn_source_menu.setPopupMode(QToolButton.InstantPopup)
+            self.btn_source_menu.setToolTip("Bulk CDN Download, Phone ADB, Detected Builds & Tools")
+            src_menu = QMenu(self.btn_source_menu)
+            act_bulk = QAction("Bulk HoYoverse CDN Download...", self)
+            act_bulk.triggered.connect(self._download_from_cdn)
+            src_menu.addAction(act_bulk)
+            act_adb = QAction("Android Phone (USB / Wi-Fi ADB)...", self)
+            act_adb.triggered.connect(self._load_from_phone)
+            src_menu.addAction(act_adb)
+            src_menu.addSeparator()
             if detected:
-                det_row = QHBoxLayout()
-                det_row.addWidget(QLabel("Detected Builds:"))
-                self.detected_combo = QComboBox()
-                self.detected_combo.addItem(f"Found {len(detected)} workspace(s) on disk — select to fill...", "")
+                det_menu = src_menu.addMenu(f"Detected Builds ({len(detected)})")
                 for dp in detected:
                     fr = cfg.resolve_files_root(dp)
                     plat = "On-Demand CDN" if cfg.is_cdn_workspace_root(dp) else cfg.detect_build_platform(dp, fr)
-                    self.detected_combo.addItem(f"[{plat}] {dp}", str(dp))
-                self.detected_combo.currentIndexChanged.connect(self._pick_detected)
-                det_row.addWidget(self.detected_combo, 1)
-                ws_lay.addLayout(det_row)
-            else:
-                self.detected_combo = None
+                    act_det = QAction(f"[{plat}] {dp}", self)
+                    act_det.triggered.connect(lambda _chk=False, p=str(dp): self.path_edit.setText(p))
+                    det_menu.addAction(act_det)
+            act_tools = QAction("Tools && Dependencies...", self)
+            act_tools.triggered.connect(self._open_tools)
+            src_menu.addAction(act_tools)
+            self.btn_source_menu.setMenu(src_menu)
+            hdr_row.addWidget(self.btn_source_menu)
+            lay.addLayout(hdr_row)
+
+            desc = QLabel(
+                "Use zero-install On-Demand CDN streaming or point to a local ZZZ folder."
+            )
+            desc.setWordWrap(True)
+            desc.setStyleSheet("color: #94a3b8; font-size: 11px;")
+            lay.addWidget(desc)
+
+            ws_box = QGroupBox("Active Workspace && On-Demand CDN")
+            ws_lay = QVBoxLayout(ws_box)
+            ws_lay.setSpacing(8)
 
             if cfg.is_valid_game_root(initial_root):
                 start_val = str(initial_root)
@@ -1768,7 +1936,7 @@ def launch_gui(root_path: Path):
                 start_val = str(Path.home() / "OpenZenless_ZZZ_CDN")
 
             path_row = QHBoxLayout()
-            path_row.addWidget(QLabel("Workspace Folder:"))
+            path_row.addWidget(QLabel("Workspace:"))
             self.path_edit = QLineEdit(start_val)
             self.path_edit.setPlaceholderText("Select ZZZ folder or On-Demand CDN workspace...")
             self.path_edit.textChanged.connect(lambda _t: self._validate_path())
@@ -1779,7 +1947,7 @@ def launch_gui(root_path: Path):
             ws_lay.addLayout(path_row)
 
             cdn_opts = QHBoxLayout()
-            self.chk_auto_cdn = QCheckBox("Auto-pull missing .blk files from HoYoverse CDN on export (On-Demand Mode)")
+            self.chk_auto_cdn = QCheckBox("Auto-pull missing .blk from HoYoverse CDN (On-Demand)")
             self.chk_auto_cdn.setChecked(cfg.is_auto_cdn_pull_enabled())
             self.chk_auto_cdn.stateChanged.connect(lambda _s: self._validate_path())
             cdn_opts.addWidget(self.chk_auto_cdn, 1)
@@ -1795,20 +1963,17 @@ def launch_gui(root_path: Path):
 
             self.status_lbl = QLabel("")
             self.status_lbl.setWordWrap(True)
+            self.status_lbl.setStyleSheet("font-size: 11px;")
             ws_lay.addWidget(self.status_lbl)
             lay.addWidget(ws_box)
-
-            src_box = QGroupBox("Acquire / Switch Game Files")
-            grid = QGridLayout(src_box)
-            grid.setHorizontalSpacing(10)
-            grid.setVerticalSpacing(10)
 
             def _make_card(card_title: str, body: str, btn_label: str, slot, primary: bool = False) -> QFrame:
                 card = QFrame()
                 card.setObjectName("sourceCard")
+                card.setMinimumHeight(124)
                 c_lay = QVBoxLayout(card)
-                c_lay.setContentsMargins(12, 10, 12, 10)
-                c_lay.setSpacing(6)
+                c_lay.setContentsMargins(14, 12, 14, 12)
+                c_lay.setSpacing(8)
                 t_lbl = QLabel(card_title)
                 t_lbl.setStyleSheet("font-size: 13px; font-weight: 700; color: #f59e0b;" if primary else "font-size: 13px; font-weight: 700; color: #e2e8f0;")
                 b_lbl = QLabel(body)
@@ -1817,50 +1982,39 @@ def launch_gui(root_path: Path):
                 c_lay.addWidget(t_lbl)
                 c_lay.addWidget(b_lbl, 1)
                 btn = QPushButton(btn_label)
+                btn.setMinimumHeight(28)
                 if primary:
                     btn.setObjectName("primaryBtn")
                 btn.clicked.connect(slot)
                 c_lay.addWidget(btn)
                 return card
 
+            cards_row = QHBoxLayout()
+            cards_row.setSpacing(12)
             self.card_ondemand = _make_card(
                 "On-Demand CDN (Zero-Install)",
-                "Browse the bundled 196 characters & 320 maps immediately (0 GB upfront) and automatically pull only the required .blk containers when exporting.",
-                "Start in On-Demand CDN Mode",
+                "Browse 196 characters & 320 maps immediately (0 GB upfront) and pull only required .blk files on export.",
+                "Start On-Demand Mode",
                 self._start_ondemand_mode,
                 primary=True,
             )
             self.card_local = _make_card(
                 "Local Installation (PC / Android)",
-                "Point to an existing ZenlessZoneZero Game folder or previously pulled Android files/ directory on your drive.",
+                "Select an existing ZenlessZoneZero Game folder or pulled Android files/ directory on disk.",
                 "Browse Local Folder...",
                 self._browse,
             )
-            self.card_bulk_cdn = _make_card(
-                "Bulk HoYoverse CDN Download",
-                "Download all Blocks (54 GB), Assets + Audio, or the full verified ZZZ PC build with chunk MD5 resume.",
-                "Open Bulk CDN Downloader...",
-                self._download_from_cdn,
-            )
-            self.card_adb = _make_card(
-                "Android Phone (USB / Wi-Fi ADB)",
-                "Pull Blocks/, Audio/, and split APKs directly from a connected Android phone (auto-installs ADB if needed).",
-                "Open Phone ADB Importer...",
-                self._load_from_phone,
-            )
-            grid.addWidget(self.card_ondemand, 0, 0)
-            grid.addWidget(self.card_local, 0, 1)
-            grid.addWidget(self.card_bulk_cdn, 1, 0)
-            grid.addWidget(self.card_adb, 1, 1)
-            lay.addWidget(src_box, 1)
+            cards_row.addWidget(self.card_ondemand, 1)
+            cards_row.addWidget(self.card_local, 1)
+            lay.addLayout(cards_row, 1)
 
             btn_row = QHBoxLayout()
-            btn_tools = QPushButton("Tools & Dependencies...")
-            btn_tools.setToolTip("Inspect and auto-install AnimeStudio.CLI, Wine, .NET 9, ADB, vgmstream & Blender")
-            btn_tools.clicked.connect(self._open_tools)
-            btn_row.addWidget(btn_tools)
+            btn_row.setSpacing(8)
+            hint_lbl = QLabel("Bulk CDN, Phone ADB & Tools in ☰")
+            hint_lbl.setStyleSheet("color: #64748b; font-size: 11px;")
+            btn_row.addWidget(hint_lbl)
             btn_row.addStretch()
-            self.btn_skip = QPushButton("Cancel / Skip")
+            self.btn_skip = QPushButton("Cancel")
             self.btn_skip.clicked.connect(self.reject)
             self.btn_continue = QPushButton("Use Selected Workspace")
             self.btn_continue.setObjectName("primaryBtn")
@@ -1870,12 +2024,6 @@ def launch_gui(root_path: Path):
             lay.addLayout(btn_row)
 
             self._validate_path()
-
-        def _pick_detected(self, idx: int):
-            if self.detected_combo and idx > 0:
-                p = self.detected_combo.itemData(idx)
-                if p:
-                    self.path_edit.setText(p)
 
         def _browse(self):
             start = self.path_edit.text().strip() or str(Path.home())
@@ -1992,10 +2140,20 @@ def launch_gui(root_path: Path):
             self.audio_groups_cache: list[dict] | None = None
             self.basic_all_items: list[dict] = []
 
+            self.portrait_store = portraits.get_portrait_store()
+            self.portrait_catalog = self.portrait_store.load_cached_catalog()
+            self._pix_cache: dict[tuple[str, int, str], QPixmap] = {}
+            self._url_tree_items: dict[str, list[QTreeWidgetItem]] = {}
+            self._selected_portrait_url: str = ""
+            self.portrait_sigs = _PortraitSignals(self)
+            self.portrait_sigs.catalog_ready.connect(self._on_portrait_catalog_ready)
+            self.portrait_sigs.image_ready.connect(self._on_portrait_image_ready)
+
             self._build_ui()
             self._populate_tree()
             self._populate_basic_categories()
             self._refresh_version_badge()
+            self.portrait_store.refresh_catalog_async(on_ready=self.portrait_sigs.catalog_ready.emit)
             if self.files_root.exists():
                 self.open_directory(self.files_root)
 
@@ -2004,6 +2162,14 @@ def launch_gui(root_path: Path):
 
         def _load_char_blocks(self) -> dict[str, list[str]]:
             return load_character_index()
+
+        def _prune_workers(self):
+            self.workers = [th for th in self.workers if th.isRunning()]
+
+        def _track_worker(self, w: QThread):
+            self._prune_workers()
+            self.workers.append(w)
+            w.finished.connect(self._prune_workers)
 
         def _build_ui(self):
             root_widget = QWidget()
@@ -2014,67 +2180,87 @@ def launch_gui(root_path: Path):
 
             header = QWidget()
             header.setObjectName("headerBanner")
+            header.setFixedHeight(44)
             h_lay = QHBoxLayout(header)
-            h_lay.setContentsMargins(14, 10, 14, 10)
-            h_lay.setSpacing(12)
+            h_lay.setContentsMargins(12, 6, 12, 6)
+            h_lay.setSpacing(10)
 
             logo_lbl = QLabel()
             if cfg.LOGO_HEADER.is_file():
                 pix = QPixmap(str(cfg.LOGO_HEADER))
                 if not pix.isNull():
-                    logo_lbl.setPixmap(pix.scaledToHeight(32, Qt.SmoothTransformation))
+                    logo_lbl.setPixmap(pix.scaledToHeight(24, Qt.SmoothTransformation))
             else:
                 logo_lbl.setText("OpenZenless")
-                logo_lbl.setStyleSheet("font-size: 18px; font-weight: 700; color: #f59e0b;")
+                logo_lbl.setStyleSheet("font-size: 16px; font-weight: 700; color: #f59e0b;")
             h_lay.addWidget(logo_lbl)
+
+            mode_tabs = QFrame()
+            mode_tabs.setObjectName("modeTabs")
+            tab_lay = QHBoxLayout(mode_tabs)
+            tab_lay.setContentsMargins(2, 2, 2, 2)
+            tab_lay.setSpacing(2)
 
             self.btn_mode_basic = QPushButton("Basic")
             self.btn_mode_basic.setObjectName("modeBtn")
             self.btn_mode_basic.setCheckable(True)
             self.btn_mode_basic.setChecked(True)
             self.btn_mode_basic.clicked.connect(lambda: self._switch_mode(0))
-            h_lay.addWidget(self.btn_mode_basic)
+            tab_lay.addWidget(self.btn_mode_basic)
 
             self.btn_mode_adv = QPushButton("Advanced")
             self.btn_mode_adv.setObjectName("modeBtn")
             self.btn_mode_adv.setCheckable(True)
             self.btn_mode_adv.clicked.connect(lambda: self._switch_mode(1))
-            h_lay.addWidget(self.btn_mode_adv)
+            tab_lay.addWidget(self.btn_mode_adv)
 
             self.btn_mode_viewer = QPushButton("3D Viewer")
             self.btn_mode_viewer.setObjectName("modeBtn")
             self.btn_mode_viewer.setCheckable(True)
             self.btn_mode_viewer.setToolTip("Interactive 3D GLB + Catalog Viewer for exported Characters & Maps")
             self.btn_mode_viewer.clicked.connect(lambda: self._switch_mode(2))
-            h_lay.addWidget(self.btn_mode_viewer)
+            tab_lay.addWidget(self.btn_mode_viewer)
 
+            h_lay.addWidget(mode_tabs)
             h_lay.addStretch()
 
-            self.header_version_pill = QPushButton("Checking build...")
-            self.header_version_pill.setObjectName("versionPill")
-            self.header_version_pill.setToolTip("Click to view full ZZZ build & CLI/Wine details")
-            self.header_version_pill.clicked.connect(self.show_version_dialog)
-            h_lay.addWidget(self.header_version_pill)
-
-            self.btn_open_folder = QPushButton("Game Source...")
-            self.btn_open_folder.setToolTip("Configure On-Demand CDN, Local Game Folder, Bulk CDN Download, or Phone ADB Import")
-            self.btn_open_folder.clicked.connect(self.choose_root_folder)
-            h_lay.addWidget(self.btn_open_folder)
-
-            self.btn_rebuild_map = QPushButton("Rebuild Asset Map...")
-            self.btn_rebuild_map.setToolTip("Scan game files with AnimeStudio.CLI to rebuild character & stage indexes")
-            self.btn_rebuild_map.clicked.connect(self.rebuild_asset_map)
-            h_lay.addWidget(self.btn_rebuild_map)
-
-            self.btn_batch_export = QPushButton("Batch Export...")
+            self.btn_batch_export = QPushButton("Export...")
             self.btn_batch_export.setObjectName("primaryBtn")
-            self.btn_batch_export.setToolTip("Export characters, animations, scenes, fonts, audio, or full game (Ctrl+E)")
+            self.btn_batch_export.setToolTip("Batch export characters, animations, scenes, fonts, audio, or full game (Ctrl+E)")
             self.btn_batch_export.clicked.connect(self.open_batch_export_dialog)
             h_lay.addWidget(self.btn_batch_export)
 
-            self.btn_docs = QPushButton("Docs / Help")
-            self.btn_docs.clicked.connect(self.show_docs_dialog)
-            h_lay.addWidget(self.btn_docs)
+            self.btn_more = QToolButton()
+            self.btn_more.setObjectName("menuBtn")
+            self.btn_more.setText("☰")
+            self.btn_more.setPopupMode(QToolButton.InstantPopup)
+            self.btn_more.setToolTip("Menu: Game Sources, Asset Map, Tools, Settings & Docs")
+            more_menu = QMenu(self.btn_more)
+            self.act_sources = QAction("Game Sources...", self)
+            self.act_sources.triggered.connect(self.choose_root_folder)
+            more_menu.addAction(self.act_sources)
+            more_menu.addSeparator()
+            self.act_rebuild_map = QAction("Rebuild / Validate Asset Map...", self)
+            self.act_rebuild_map.triggered.connect(self.rebuild_asset_map)
+            more_menu.addAction(self.act_rebuild_map)
+            self.act_tools = QAction("Tools && Dependencies...", self)
+            self.act_tools.triggered.connect(self.show_version_dialog)
+            more_menu.addAction(self.act_tools)
+            self.act_output = QAction("Output Folder...", self)
+            self.act_output.triggered.connect(self._choose_output_root)
+            more_menu.addAction(self.act_output)
+            more_menu.addSeparator()
+            self.act_quick_guide = QAction("Quick Guide (F1)", self)
+            self.act_quick_guide.triggered.connect(self.show_quick_guide_dialog)
+            more_menu.addAction(self.act_quick_guide)
+            self.act_docs = QAction("Documentation && Guides...", self)
+            self.act_docs.triggered.connect(self.show_docs_dialog)
+            more_menu.addAction(self.act_docs)
+            self.act_about = QAction("About OpenZenless", self)
+            self.act_about.triggered.connect(self.show_about_dialog)
+            more_menu.addAction(self.act_about)
+            self.btn_more.setMenu(more_menu)
+            h_lay.addWidget(self.btn_more)
 
             root_layout.addWidget(header)
 
@@ -2137,9 +2323,10 @@ def launch_gui(root_path: Path):
             filter_row.addWidget(self.type_filter)
             center_lay.addLayout(filter_row)
 
-            QShortcut(QKeySequence("Ctrl+F"), self, activated=self.search_box.setFocus)
+            QShortcut(QKeySequence("Ctrl+F"), self, activated=self._focus_search)
             QShortcut(QKeySequence("Ctrl+E"), self, activated=self.open_batch_export_dialog)
             QShortcut(QKeySequence("F5"), self, activated=self._refresh_current_view)
+            QShortcut(QKeySequence(Qt.Key_F1), self, activated=self.show_quick_guide_dialog)
 
             self.table = QTableWidget(0, 4)
             self.table.setHorizontalHeaderLabels(["Name", "Type / Format", "Size", "Details / Path"])
@@ -2153,6 +2340,9 @@ def launch_gui(root_path: Path):
             self.table.setColumnWidth(0, 260)
             self.table.itemSelectionChanged.connect(self._on_table_selection)
             self.table.itemDoubleClicked.connect(self._on_table_double_click)
+            QShortcut(QKeySequence(Qt.Key_Backspace), self.table, activated=self.go_up, context=Qt.WidgetWithChildrenShortcut)
+            QShortcut(QKeySequence(Qt.Key_Return), self.table, activated=self.open_selected_item, context=Qt.WidgetWithChildrenShortcut)
+            QShortcut(QKeySequence(Qt.Key_Enter), self.table, activated=self.open_selected_item, context=Qt.WidgetWithChildrenShortcut)
             center_lay.addWidget(self.table)
             splitter.addWidget(center_box)
 
@@ -2210,10 +2400,26 @@ def launch_gui(root_path: Path):
             self.mode_stack.addWidget(self.viewer_page)
 
             self.status = QStatusBar()
+            self.status.setSizeGripEnabled(False)
             self.progress = QProgressBar()
-            self.progress.setMaximumWidth(180)
+            self.progress.setMaximumWidth(160)
+            self.progress.setMaximumHeight(14)
             self.progress.setVisible(False)
             self.status.addPermanentWidget(self.progress)
+            self.status_source_pill = QPushButton("Loading source...")
+            self.status_source_pill.setObjectName("statusPill")
+            self.status_source_pill.setCursor(Qt.PointingHandCursor)
+            self.status_source_pill.clicked.connect(self.choose_root_folder)
+            self.status.addPermanentWidget(self.status_source_pill)
+            self.status_tools_pill = QPushButton("● Checking tools")
+            self.status_tools_pill.setObjectName("statusPill")
+            self.status_tools_pill.setCursor(Qt.PointingHandCursor)
+            self.status_tools_pill.clicked.connect(self.show_version_dialog)
+            self.status.addPermanentWidget(self.status_tools_pill)
+            self.status_ver_lbl = QLabel(f"v{__version__}")
+            self.status_ver_lbl.setObjectName("statusVerLbl")
+            self.status.addPermanentWidget(self.status_ver_lbl)
+            self.header_version_pill = self.status_source_pill
             self.setStatusBar(self.status)
 
         def _switch_mode(self, idx: int):
@@ -2226,6 +2432,18 @@ def launch_gui(root_path: Path):
             self.btn_mode_viewer.setChecked(idx == 2)
             if idx == 2:
                 self.viewer_widget.refresh_catalog()
+
+        def _focus_search(self):
+            idx = self.mode_stack.currentIndex()
+            if idx == 0:
+                self.basic_search.setFocus()
+                self.basic_search.selectAll()
+            elif idx == 1:
+                self.search_box.setFocus()
+                self.search_box.selectAll()
+            elif idx == 2 and hasattr(self, "viewer_widget") and hasattr(self.viewer_widget, "search_edit"):
+                self.viewer_widget.search_edit.setFocus()
+                self.viewer_widget.search_edit.selectAll()
 
         def _release_viewer_before_heavy_task(self, reason: str = "starting task"):
             if hasattr(self, "viewer_widget") and self.viewer_widget.has_loaded_scene():
@@ -2332,6 +2550,8 @@ def launch_gui(root_path: Path):
             page.setContentsMargins(8, 8, 8, 8)
 
             self.basic_cats = QListWidget()
+            self.basic_cats.setMinimumWidth(165)
+            self.basic_cats.setMaximumWidth(205)
             self.basic_cats.currentRowChanged.connect(self._on_basic_category_changed)
             page.addWidget(self.basic_cats)
 
@@ -2339,17 +2559,22 @@ def launch_gui(root_path: Path):
             mid_lay = QVBoxLayout(mid)
             mid_lay.setContentsMargins(0, 0, 0, 0)
             mid_lay.setSpacing(6)
+            top_filter_row = QHBoxLayout()
+            top_filter_row.setSpacing(6)
             self.basic_search = QLineEdit()
-            self.basic_search.setPlaceholderText("Search category items (name, ID, skin, section)...")
+            self.basic_search.setPlaceholderText("Search items... (Ctrl+F)")
             self.basic_search.textChanged.connect(self._filter_basic_items)
-            mid_lay.addWidget(self.basic_search)
+            top_filter_row.addWidget(self.basic_search, 3)
 
             self.basic_kind_combo = QComboBox()
+            self.basic_kind_combo.setMinimumWidth(150)
             self.basic_kind_combo.setToolTip("Filter by detected type / category")
             self.basic_kind_combo.currentIndexChanged.connect(self._on_basic_kind_changed)
-            mid_lay.addWidget(self.basic_kind_combo)
+            top_filter_row.addWidget(self.basic_kind_combo, 2)
+            mid_lay.addLayout(top_filter_row)
 
             self.basic_tree = QTreeWidget()
+            self.basic_tree.setIconSize(QSize(26, 26))
             self.basic_tree.setHeaderLabels(["Name / Group", "Count / Status", "Identifier"])
             self.basic_tree.setAlternatingRowColors(True)
             self.basic_tree.setRootIsDecorated(True)
@@ -2360,31 +2585,89 @@ def launch_gui(root_path: Path):
             hdr.setSectionResizeMode(0, QHeaderView.Interactive)
             hdr.setSectionResizeMode(1, QHeaderView.ResizeToContents)
             hdr.setSectionResizeMode(2, QHeaderView.Stretch)
-            self.basic_tree.setColumnWidth(0, 320)
+            self.basic_tree.setColumnWidth(0, 260)
             self.basic_tree.itemSelectionChanged.connect(self._on_basic_item_selected)
             self.basic_tree.itemDoubleClicked.connect(lambda _it, _col: self._basic_inspect_in_advanced())
             mid_lay.addWidget(self.basic_tree)
             page.addWidget(mid)
 
             detail = QWidget()
+            detail.setMinimumWidth(340)
+            detail.setMaximumWidth(455)
             d_lay = QVBoxLayout(detail)
-            d_lay.setContentsMargins(8, 0, 0, 0)
+            d_lay.setContentsMargins(6, 0, 0, 0)
             d_lay.setSpacing(8)
-            self.basic_title = QLabel("Select an item to inspect or export")
-            self.basic_title.setStyleSheet("font-size: 15px; font-weight: 700; color: #f59e0b;")
-            self.basic_title.setWordWrap(True)
-            d_lay.addWidget(self.basic_title)
 
-            self.basic_info = QPlainTextEdit()
-            self.basic_info.setReadOnly(True)
-            self.basic_info.setFont(QFont("JetBrains Mono, Consolas, monospace", 10))
+            self.basic_hero = QFrame()
+            self.basic_hero.setObjectName("detailHero")
+            hero_lay = QHBoxLayout(self.basic_hero)
+            hero_lay.setContentsMargins(12, 10, 12, 10)
+            hero_lay.setSpacing(12)
+
+            self.basic_avatar_lbl = QLabel()
+            self.basic_avatar_lbl.setFixedSize(70, 70)
+            self.basic_avatar_lbl.setAlignment(Qt.AlignCenter)
+            hero_lay.addWidget(self.basic_avatar_lbl)
+
+            hero_meta = QVBoxLayout()
+            hero_meta.setContentsMargins(0, 0, 0, 0)
+            hero_meta.setSpacing(3)
+            self.basic_title = QLabel("Select an item to inspect")
+            self.basic_title.setStyleSheet("font-size: 15px; font-weight: 700; color: #f8fafc;")
+            self.basic_title.setWordWrap(True)
+            hero_meta.addWidget(self.basic_title)
+
+            self.basic_subtitle = QLabel("")
+            self.basic_subtitle.setStyleSheet("font-size: 11px; color: #94a3b8; font-family: 'JetBrains Mono', Consolas, monospace;")
+            self.basic_subtitle.setMinimumWidth(0)
+            self.basic_subtitle.setTextInteractionFlags(Qt.TextSelectableByMouse)
+            hero_meta.addWidget(self.basic_subtitle)
+
+            self.basic_badges_row = QHBoxLayout()
+            self.basic_badges_row.setContentsMargins(0, 2, 0, 0)
+            self.basic_badges_row.setSpacing(5)
+            self.basic_badge_labels: list[QLabel] = []
+            for _ in range(4):
+                b_lbl = QLabel()
+                b_lbl.setObjectName("badgePill")
+                b_lbl.setVisible(False)
+                self.basic_badges_row.addWidget(b_lbl)
+                self.basic_badge_labels.append(b_lbl)
+            self.basic_badges_row.addStretch()
+            hero_meta.addLayout(self.basic_badges_row)
+            hero_lay.addLayout(hero_meta, 1)
+            d_lay.addWidget(self.basic_hero)
+
+            stat_grid = QGridLayout()
+            stat_grid.setContentsMargins(0, 0, 0, 0)
+            stat_grid.setSpacing(6)
+            self.stat_cards: list[tuple[QFrame, QLabel, QLabel]] = []
+            for i in range(4):
+                card = QFrame()
+                card.setObjectName("statCard")
+                c_lay = QVBoxLayout(card)
+                c_lay.setContentsMargins(9, 6, 9, 6)
+                c_lay.setSpacing(2)
+                k_lbl = QLabel("—")
+                k_lbl.setStyleSheet("font-size: 9px; font-weight: 700; color: #64748b;")
+                v_lbl = QLabel("—")
+                v_lbl.setStyleSheet("font-size: 12px; font-weight: 600; color: #e2e8f0;")
+                v_lbl.setMinimumWidth(0)
+                c_lay.addWidget(k_lbl)
+                c_lay.addWidget(v_lbl)
+                stat_grid.addWidget(card, i // 2, i % 2)
+                self.stat_cards.append((card, k_lbl, v_lbl))
+            d_lay.addLayout(stat_grid)
+
+            self.basic_info = QTextBrowser()
+            self.basic_info.setOpenExternalLinks(True)
             d_lay.addWidget(self.basic_info, 1)
 
-            btn_row = QHBoxLayout()
-            self.btn_basic_inspect = QPushButton("Open in Advanced Mode")
+            self.btn_basic_inspect = QPushButton("Inspect")
+            self.btn_basic_inspect.setToolTip("Open raw containers / archive in Advanced Mode")
             self.btn_basic_inspect.clicked.connect(self._basic_inspect_in_advanced)
             self.btn_basic_inspect.setEnabled(False)
-            self.btn_basic_view3d = QPushButton("View in 3D Viewer")
+            self.btn_basic_view3d = QPushButton("3D Viewer")
             self.btn_basic_view3d.clicked.connect(self._basic_view_in_3d)
             self.btn_basic_view3d.setVisible(False)
             self.btn_basic_export1 = QPushButton("Export...")
@@ -2394,25 +2677,151 @@ def launch_gui(root_path: Path):
             self.btn_basic_export2 = QPushButton("Animations Only")
             self.btn_basic_export2.clicked.connect(self._basic_export_secondary)
             self.btn_basic_export2.setVisible(False)
-            self.btn_basic_export_group = QPushButton("Export All in Group")
+            self.btn_basic_export_group = QPushButton("Export Family")
             self.btn_basic_export_group.clicked.connect(self._basic_export_group)
             self.btn_basic_export_group.setVisible(False)
-            self.chk_basic_shaders = QCheckBox("Export Shaders & Materials")
+            self.chk_basic_shaders = QCheckBox("Export Shaders && Materials")
             self.chk_basic_bnk = QCheckBox("Extract .bnk SFX")
             self.chk_basic_bnk.setChecked(True)
             self.chk_basic_bnk.setVisible(False)
-            btn_row.addWidget(self.btn_basic_inspect)
-            btn_row.addWidget(self.btn_basic_view3d)
-            btn_row.addWidget(self.btn_basic_export1)
-            btn_row.addWidget(self.btn_basic_export2)
-            btn_row.addWidget(self.btn_basic_export_group)
-            btn_row.addWidget(self.chk_basic_shaders)
-            btn_row.addWidget(self.chk_basic_bnk)
-            d_lay.addLayout(btn_row)
+
+            btn_row1 = QHBoxLayout()
+            btn_row1.setSpacing(6)
+            btn_row1.addWidget(self.btn_basic_export1, 1)
+            btn_row1.addWidget(self.btn_basic_view3d)
+            d_lay.addLayout(btn_row1)
+
+            btn_row2 = QHBoxLayout()
+            btn_row2.setSpacing(6)
+            btn_row2.addWidget(self.btn_basic_export2)
+            btn_row2.addWidget(self.btn_basic_export_group)
+            btn_row2.addWidget(self.btn_basic_inspect)
+            btn_row2.addStretch()
+            d_lay.addLayout(btn_row2)
+
+            opt_row = QHBoxLayout()
+            opt_row.setSpacing(12)
+            opt_row.addWidget(self.chk_basic_shaders)
+            opt_row.addWidget(self.chk_basic_bnk)
+            opt_row.addStretch()
+            d_lay.addLayout(opt_row)
 
             page.addWidget(detail)
-            page.setSizes([230, 680, 560])
+            page.setSizes([185, 815, 420])
+            page.setStretchFactor(0, 0)
+            page.setStretchFactor(1, 3)
+            page.setStretchFactor(2, 1)
             return page
+
+        def _resolve_item_visual(self, r: dict) -> dict:
+            cat = r.get("cat", "")
+            accent_by_cat = {
+                "characters": "#f59e0b",
+                "bangboo": "#fb923c",
+                "monsters": "#ef4444",
+                "npcs": "#22c55e",
+                "weapons": "#a855f7",
+                "maps": "#38bdf8",
+                "media2d": "#e879f9",
+                "audio": "#2dd4bf",
+                "fonts": "#94a3b8",
+            }
+            out = {
+                "url": "",
+                "accent": accent_by_cat.get(cat, "#94a3b8"),
+                "rank": "",
+                "rank_color": "#94a3b8",
+                "element": "",
+                "element_color": "#94a3b8",
+                "specialty": "",
+                "base_stats": {},
+            }
+            if cat == "characters":
+                mids = tuple(r.get("family_member_ids") or ())
+                meta = self.portrait_catalog.lookup_character(r.get("id", ""), mids)
+                if meta:
+                    out.update(meta)
+                    out["url"] = meta.get("circle_url") or meta.get("portrait_url") or ""
+                elif r.get("role") == "proxy":
+                    out["accent"] = "#38bdf8"
+            elif cat == "weapons" and not r.get("is_folder"):
+                wmeta = self.portrait_catalog.lookup_weapon(r.get("id", ""))
+                if wmeta:
+                    out.update(wmeta)
+                    out["url"] = wmeta.get("icon_url") or ""
+                elif r.get("kind_key") == "accessory":
+                    out["accent"] = "#ec4899"
+            return out
+
+        def _pixmap_for_visual(self, vis: dict, label: str, size: int) -> tuple[QPixmap, str]:
+            url = vis.get("url", "")
+            accent = vis.get("accent") or "#f59e0b"
+            if url:
+                ck = (url, size, accent)
+                if ck in self._pix_cache:
+                    return self._pix_cache[ck], url
+                local_p = self.portrait_store.get_cached_image_path(url)
+                if local_p is not None:
+                    raw = QPixmap(str(local_p))
+                    if not raw.isNull():
+                        circ = _make_circle_pixmap(raw, size, ring_color=accent)
+                        self._pix_cache[ck] = circ
+                        return circ, url
+            fb_k = (f"fb:{label[:12]}", size, accent)
+            if fb_k not in self._pix_cache:
+                self._pix_cache[fb_k] = _make_fallback_avatar(label, size, accent=accent)
+            return self._pix_cache[fb_k], url
+
+        def _inspect_blk_sources(self, blocks: list[str]) -> tuple[int, int, int]:
+            uniq: list[str] = []
+            seen: set[str] = set()
+            for b in blocks:
+                bn = Path(str(b)).name
+                if bn and bn.lower() not in seen:
+                    seen.add(bn.lower())
+                    uniq.append(b)
+            found = 0
+            total_bytes = 0
+            for b in uniq[:250]:
+                rp = cfg.resolve_blk_path(self.game_root, b)
+                if rp is not None and rp.is_file():
+                    found += 1
+                    try:
+                        total_bytes += rp.stat().st_size
+                    except OSError:
+                        pass
+            return found, len(uniq), total_bytes
+
+        def _on_portrait_catalog_ready(self, new_cat):
+            self.portrait_catalog = new_cat
+            self._pix_cache.clear()
+            for i in range(self.basic_tree.topLevelItemCount()):
+                top = self.basic_tree.topLevelItem(i)
+                for node in [top, *(top.child(j) for j in range(top.childCount()))]:
+                    r = node.data(0, Qt.UserRole)
+                    if not isinstance(r, dict) or r.get("is_folder") or r.get("cat") not in ("characters", "weapons"):
+                        continue
+                    vis = self._resolve_item_visual(r)
+                    pix, url = self._pixmap_for_visual(vis, r.get("name", "?"), 26)
+                    node.setIcon(0, QIcon(pix))
+                    if url:
+                        self._url_tree_items.setdefault(url, []).append(node)
+                        if self.portrait_store.get_cached_image_path(url) is None:
+                            self.portrait_store.fetch_image_async(url, on_ready=self.portrait_sigs.image_ready.emit)
+            self._on_basic_item_selected()
+
+        def _on_portrait_image_ready(self, url: str, _path: str):
+            for node in self._url_tree_items.get(url, ()):
+                try:
+                    r = node.data(0, Qt.UserRole)
+                    if isinstance(r, dict):
+                        vis = self._resolve_item_visual(r)
+                        pix, _ = self._pixmap_for_visual(vis, r.get("name", "?"), 26)
+                        node.setIcon(0, QIcon(pix))
+                except RuntimeError:
+                    pass
+            if self._selected_portrait_url == url:
+                self._on_basic_item_selected()
 
         def _populate_basic_categories(self):
             self.basic_cats.clear()
@@ -3027,8 +3436,24 @@ def launch_gui(root_path: Path):
                     return ch_list, bool(parent_r.get("is_folder"))
                 return ch_list, bool(parent_r.get("is_folder"))
 
+            self._url_tree_items = {}
             self.basic_tree.clear()
+            fetch_budget = 110
             first_item: QTreeWidgetItem | None = None
+
+            def _apply_node_icon(node: QTreeWidgetItem, row_d: dict):
+                nonlocal fetch_budget
+                if row_d.get("is_folder") or row_d.get("cat") not in ("characters", "weapons"):
+                    return
+                vis = self._resolve_item_visual(row_d)
+                pix, url = self._pixmap_for_visual(vis, row_d.get("name", "?"), 26)
+                node.setIcon(0, QIcon(pix))
+                if url:
+                    self._url_tree_items.setdefault(url, []).append(node)
+                    if fetch_budget > 0 and self.portrait_store.get_cached_image_path(url) is None:
+                        fetch_budget -= 1
+                        self.portrait_store.fetch_image_async(url, on_ready=self.portrait_sigs.image_ready.emit)
+
             for r in self.basic_all_items:
                 if not _kind_ok(r):
                     continue
@@ -3038,10 +3463,12 @@ def launch_gui(root_path: Path):
                     continue
                 top = QTreeWidgetItem([r["name"], r["status"], r["id"]])
                 top.setData(0, Qt.UserRole, r)
+                _apply_node_icon(top, r)
                 vis_children, expand_node = _visible_children(r)
                 for c in vis_children:
                     ch_it = QTreeWidgetItem([c["name"], c["status"], c["id"]])
                     ch_it.setData(0, Qt.UserRole, c)
+                    _apply_node_icon(ch_it, c)
                     top.addChild(ch_it)
                 self.basic_tree.addTopLevelItem(top)
                 if expand_node and vis_children:
@@ -3056,9 +3483,40 @@ def launch_gui(root_path: Path):
             it = self.basic_tree.currentItem()
             return it.data(0, Qt.UserRole) if it else None
 
+        def _set_hero_badges(self, badges: list[tuple[str, str, str]]):
+            shown = list(badges[:len(self.basic_badge_labels)])
+            for idx, lbl in enumerate(self.basic_badge_labels):
+                if idx < len(shown):
+                    text, bg, fg = shown[idx]
+                    lbl.setText(str(text))
+                    lbl.setStyleSheet(
+                        f"background-color: {bg}; color: {fg}; border: 1px solid {fg}; "
+                        "border-radius: 5px; padding: 2px 7px; font-size: 10px; font-weight: 700;"
+                    )
+                    lbl.setVisible(True)
+                else:
+                    lbl.setVisible(False)
+
+        def _set_stat_cards(self, cards_data: list[tuple[str, str]]):
+            padded = list(cards_data[:4])
+            while len(padded) < 4:
+                padded.append(("—", "—"))
+            for (frame, k_lbl, v_lbl), (title, val) in zip(self.stat_cards, padded):
+                k_lbl.setText(str(title).upper())
+                v_lbl.setText(str(val))
+                frame.setToolTip(f"{title}: {val}")
+
         def _on_basic_item_selected(self):
             r = self._selected_basic_item()
             if not r:
+                self._selected_portrait_url = ""
+                self.basic_avatar_lbl.setPixmap(_make_fallback_avatar("OZ", 70, "#475569"))
+                self.basic_hero.setStyleSheet("QFrame#detailHero { background-color: #131824; border: 1px solid #253047; border-radius: 10px; }")
+                self.basic_title.setText("Select an item to inspect")
+                self.basic_subtitle.setText("")
+                self._set_hero_badges([])
+                self._set_stat_cards([])
+                self.basic_info.setHtml("<p style='color:#64748b;'>Choose an entry on the left to inspect metadata, export status, and files.</p>")
                 self.btn_basic_inspect.setEnabled(False)
                 self.btn_basic_view3d.setVisible(False)
                 self.btn_basic_export1.setEnabled(False)
@@ -3067,9 +3525,9 @@ def launch_gui(root_path: Path):
                 self.chk_basic_shaders.setVisible(False)
                 self.chk_basic_bnk.setVisible(False)
                 return
+
             cat = r["cat"]
             is_folder = bool(r.get("is_folder"))
-            self.basic_title.setText(r["name"])
             can_inspect = (not is_folder) and (
                 bool(r.get("blocks")) or bool(r.get("path")) or bool(r.get("pck_paths")) or cat == "fonts"
             )
@@ -3082,110 +3540,48 @@ def launch_gui(root_path: Path):
             self.chk_basic_shaders.setVisible(cat in ("characters", "bangboo", "monsters", "npcs", "weapons", "maps"))
             self.chk_basic_bnk.setVisible(cat == "audio")
 
-            lines = [f"Category : {cat}", f"ID / Key : {r['id']}", f"Status   : {r['status']}"]
-            info = r.get("info")
-            if info:
-                if cat == "characters":
-                    lines.append(f"Type     : {catalog.CHAR_KIND_LABELS.get(info['kind'], info['kind'])}")
-                    if info.get("base"):
-                        lines.append(f"Base     : {info['base']}")
-                    if info.get("family_display") and len(mem_ids) > 1:
-                        lines.append(f"Family   : {info['family_display']} ({len(mem_ids)} member(s))")
-                    lines.append(f"Meshes   : {info['mesh_count']} .blk")
-                    anim_src = f" (inherited from {info['anim_inherited_from']})" if info.get("anim_inherited_from") else ""
-                    lines.append(f"Animations: {info['anim_count']} clips{anim_src}")
-                    if not is_folder:
-                        sig_w = catalog.get_agent_signature_wengine(r["id"])
-                        if sig_w:
-                            lines.append(f"W-Engine : {sig_w[1]} ({sig_w[0]})")
-                elif cat in ("bangboo", "monsters", "npcs", "weapons"):
-                    lines.append(f"Type     : {info.get('kind', cat)}")
-                    if cat == "weapons" and not is_folder and info.get("wengine_owner"):
-                        lines.append(f"Owner    : {info['wengine_owner']}")
-                    lines.append(f"Meshes   : {info.get('mesh_count', 0)} .blk")
-                    lines.append(f"Animations: {info.get('anim_count', 0)} clips")
-                elif cat == "maps":
-                    lines.append(f"Type     : {catalog.MAP_CATEGORY_LABELS.get(info['category'], info['category'])}")
-                    if info.get("layer_of"):
-                        lines.append(f"Layer of : {info['layer_of']}")
-                    if info.get("variant_of"):
-                        lines.append(f"Duplicate of: {info['variant_of']}")
-                    if info["sectors"]:
-                        lines.append(f"Sectors  : {info['sectors']} (coverage {(info['coverage'] or 0) * 100:.0f}%)")
-                    if info.get("extra_scenes"):
-                        oz_m = load_oz_map_index().get(r["id"]) or {}
-                        ex_list = [
-                            str(e.get("cab") or e.get("blk") or "")
-                            for e in (oz_m.get("extra_scenes") or ())
-                            if isinstance(e, dict)
-                        ]
-                        lines.append(f"Extra scenes: {len(ex_list)} ({', '.join(ex_list)})")
-                for iss in r.get("issues", []):
-                    lines.append(f"! Issue  : {iss}")
+            vis = self._resolve_item_visual(r)
+            accent = vis.get("accent") or "#f59e0b"
+            c_acc = QColor(accent)
+            border_hex = c_acc.name() if c_acc.isValid() else "#253047"
+            self.basic_hero.setStyleSheet(
+                f"QFrame#detailHero {{ background-color: #131824; border: 1px solid {border_hex}; border-radius: 10px; }}"
+            )
+            av_pix, p_url = self._pixmap_for_visual(vis, r["name"], 70)
+            self._selected_portrait_url = p_url
+            if p_url and self.portrait_store.get_cached_image_path(p_url) is None:
+                self.portrait_store.fetch_image_async(p_url, on_ready=self.portrait_sigs.image_ready.emit)
+            self.basic_avatar_lbl.setPixmap(av_pix)
 
-            if cat in ("characters", "bangboo", "monsters", "npcs", "weapons"):
-                btn_lbls = {
-                    "characters": "Export Whole Character",
-                    "bangboo": "Export Bangboo (GLB)",
-                    "monsters": "Export Monster / Boss",
-                    "npcs": "Export NPC",
-                    "weapons": "Export 3D Model",
-                }
-                self.btn_basic_export1.setText(btn_lbls[cat])
-                self.btn_basic_export2.setText("Export Animations Only")
-                if len(mem_ids) > 1:
-                    self.btn_basic_export_group.setText(f"Export Family ({len(mem_ids)})")
-                if r.get("blocks"):
-                    lines.append(f"Blocks   : {', '.join(r['blocks'][:15])}")
-                if is_folder:
-                    lines.append(f"Subgroup contains {len(r.get('children') or [])} item(s). Expand to select and export one.")
-                exp_dir = {
-                    "characters": cfg.FINAL_ROOT / "Characters" / r["id"],
-                    "bangboo": cfg.FINAL_ROOT / "Exports" / r["id"],
-                    "monsters": cfg.FINAL_ROOT / "Exports" / "Monsters" / r["id"],
-                    "npcs": cfg.FINAL_ROOT / "Exports" / "NPCs" / r["id"],
-                    "weapons": cfg.FINAL_ROOT / "Exports" / ("Weapons" if r.get("category_src") == "weapons" else "Props") / r["id"],
-                }.get(cat)
-                if exp_dir and exp_dir.exists():
-                    files = sorted(str(p.relative_to(exp_dir)) for p in exp_dir.rglob("*") if p.is_file())
-                    lines.append(f"\nExported Files ({len(files)}):")
-                    lines.extend(f"  - {f}" for f in files[:30])
-            elif cat == "maps":
-                self.btn_basic_export1.setText("Export Curated Map (GLB)")
-                lines.append(f"Blocks ({len(r['blocks'])}): {', '.join(r['blocks'][:20])}")
-            elif cat == "media2d":
-                sk = r.get("subkind")
-                self.btn_basic_export1.setText(
-                    "Export UI Sprite Pack" if sk == "sprite_pack"
-                    else "Export Spine 2D Rig" if sk == "spine"
-                    else "Export Section Texture2Ds"
-                )
-                if is_folder:
-                    lines.append(f"Subgroup contains {len(r.get('children') or [])} item(s). Expand to select and export one.")
-                else:
-                    lines.append(f"Blocks ({len(r['blocks'])}): {', '.join(r['blocks'][:20])}")
-                    if r.get("samples"):
-                        lines.append("\nSample Assets:")
-                        lines.extend(f"  - {s}" for s in r["samples"])
-            elif cat == "audio":
-                if r.get("subkind") == "mapped_group":
-                    self.btn_basic_export1.setText("Extract Mapped Group")
-                    lines.append(f"Source .pck(s): {', '.join(Path(p).name for p in r.get('pck_paths', [])[:10])}")
-                    lines.append(f"Entries  : {r.get('count', 0)} (SoundBanks: {r.get('bnk_count', 0)})")
-                else:
-                    self.btn_basic_export1.setText("Unpack .pck Audio")
-                    lines.append(f"File Path: {r.get('path', '')}")
-            elif cat == "fonts":
-                if r.get("subkind") == "data_pack":
-                    self.btn_basic_export1.setText("Export Data Pack")
-                    lines.append(f"Blocks ({len(r['blocks'])}): {', '.join(r['blocks'][:20])}")
-                    if r.get("samples"):
-                        lines.append("\nSample Assets:")
-                        lines.extend(f"  - {s}" for s in r["samples"])
-                else:
-                    self.btn_basic_export1.setText("Export All Fonts (TTF/OTF)")
-                    if r.get("blocks"):
-                        lines.append(f"Font Blocks ({len(r['blocks'])}): {', '.join(r['blocks'][:20])}")
+            self.basic_title.setText(r["name"])
+            self.basic_subtitle.setText(f"{cat.upper()}  •  {r['id']}")
+
+            info = r.get("info")
+            badges: list[tuple[str, str, str]] = []
+            if vis.get("rank"):
+                r_col = vis.get("rank_color") or "#f59e0b"
+                badges.append((f"{vis['rank']}-Rank", "#251d10" if vis["rank"] == "S" else "#201730", r_col))
+            if vis.get("element"):
+                e_col = vis.get("element_color") or "#38bdf8"
+                badges.append((vis["element"], "#132033", e_col))
+            if vis.get("specialty"):
+                badges.append((vis["specialty"], "#1b2232", "#cbd5e1"))
+            if cat == "characters" and info and len(badges) < 3:
+                badges.append((catalog.CHAR_KIND_LABELS.get(info["kind"], info["kind"]), "#182030", "#e2e8f0"))
+            elif cat == "maps" and info:
+                badges.append((catalog.MAP_CATEGORY_LABELS.get(info["category"], info["category"]), "#132334", "#7dd3fc"))
+            elif cat in ("bangboo", "monsters", "npcs", "weapons") and info and not vis.get("specialty"):
+                kind_lbl = {
+                    "wengine": "W-Engine",
+                    "accessory": "Accessory",
+                    "destruction": "Destructible",
+                }.get(str(info.get("kind") or cat).lower(), str(info.get("kind") or cat).title())
+                badges.append((kind_lbl, "#1b2232", "#cbd5e1"))
+            elif cat in ("media2d", "audio", "fonts"):
+                badges.append((str(r.get("subkind") or cat).replace("_", " ").title(), "#1b2232", "#cbd5e1"))
+            self._set_hero_badges(badges)
+
+            blocks = r.get("blocks") or []
             req_chk_blks: list[str] = []
             if cat in ("characters", "bangboo") and not is_folder:
                 oz_rec = load_oz_character_index().get(r["id"])
@@ -3200,19 +3596,236 @@ def launch_gui(root_path: Path):
                 oz_rec = load_oz_map_index().get(r["id"])
                 if isinstance(oz_rec, dict):
                     req_chk_blks = collect_map_required_blks(r["id"], oz_rec)
-            if not req_chk_blks and not is_folder and r.get("blocks"):
-                req_chk_blks = list(r.get("blocks") or [])
-            if req_chk_blks:
-                local_n = sum(1 for b in req_chk_blks if cfg.resolve_blk_path(self.game_root, str(b)) is not None)
-                miss_n = len(req_chk_blks) - local_n
-                if miss_n == 0:
-                    lines.append(f"Sources  : {local_n}/{len(req_chk_blks)} .blk on disk (ready offline)")
-                elif cfg.is_auto_cdn_pull_enabled():
-                    lines.append(f"Sources  : {local_n}/{len(req_chk_blks)} .blk on disk ({miss_n} will auto-pull via CDN on export)")
-                else:
-                    lines.append(f"Sources  : {local_n}/{len(req_chk_blks)} .blk on disk ({miss_n} missing locally)")
+            blocks = req_chk_blks or list(blocks)
+            found_blk, total_blk, blk_bytes = self._inspect_blk_sources(blocks)
+            src_stat = f"{found_blk}/{total_blk} .blk ({human_size(blk_bytes)})" if total_blk else "Catalog entry"
 
-            self.basic_info.setPlainText("\n".join(lines))
+            stats: list[tuple[str, str]] = []
+            extra_rows: list[tuple[str, str]] = []
+            sig_w = None
+
+            if info and cat == "characters":
+                sig_w = catalog.get_agent_signature_wengine(r["id"]) if not is_folder else None
+                anim_src = f" (from {info['anim_inherited_from']})" if info.get("anim_inherited_from") else ""
+                stats = [
+                    ("Meshes / Blocks", f"{info['mesh_count']} mesh • {len(blocks)} .blk"),
+                    ("Animations", f"{info['anim_count']} clips"),
+                    ("Local Sources", src_stat),
+                    ("Signature W-Engine", sig_w[1] if sig_w else (f"Family ({len(mem_ids)})" if len(mem_ids) > 1 else (info.get("base") or "Standalone"))),
+                ]
+                if info.get("base"):
+                    extra_rows.append(("Base Variant", info["base"]))
+                if info.get("family_display") and len(mem_ids) > 1:
+                    extra_rows.append(("Family Group", f"{info['family_display']} ({len(mem_ids)} member(s))"))
+                if sig_w:
+                    extra_rows.append(("Signature W-Engine", f"{sig_w[1]} ({sig_w[0]})"))
+                if anim_src:
+                    extra_rows.append(("Animation Rig", info["anim_inherited_from"]))
+            elif info and cat in ("bangboo", "monsters", "npcs", "weapons"):
+                w_owner = info.get("wengine_owner") or ""
+                raw_kind = str(info.get("kind") or cat)
+                kind_lbl = {
+                    "wengine": "W-Engine",
+                    "accessory": "Proxy Accessory",
+                    "item": "Item",
+                    "device": "Device",
+                    "destruction": "Destructible",
+                    "prop": "Prop",
+                    "bangboo": "Bangboo",
+                }.get(raw_kind.lower(), raw_kind.title())
+                if cat == "weapons" and vis.get("rank"):
+                    kind_lbl = f"{vis['rank']}-Rank W-Engine"
+                mesh_n = int(info.get("mesh_count") or 0)
+                slot3 = (
+                    ("Specialty", vis["specialty"])
+                    if (cat == "weapons" and vis.get("specialty") and mesh_n == 0)
+                    else ("Meshes", f"{mesh_n} mesh .blk")
+                )
+                stats = [
+                    ("Type", kind_lbl),
+                    ("Signature Agent" if w_owner else "Animations", w_owner or f"{info.get('anim_count', 0)} clips"),
+                    slot3,
+                    ("Local Sources", src_stat),
+                ]
+                if cat == "weapons" and w_owner:
+                    extra_rows.append(("Signature Agent", w_owner))
+                    extra_rows.append(("Animations", f"{info.get('anim_count', 0)} clips"))
+            elif info and cat == "maps":
+                ex_list: list[str] = []
+                if info.get("extra_scenes"):
+                    oz_m = load_oz_map_index().get(r["id"]) or {}
+                    ex_list = [
+                        str(e.get("cab") or e.get("blk") or "")
+                        for e in (oz_m.get("extra_scenes") or ())
+                        if isinstance(e, dict)
+                    ]
+                sec_str = f"{info['sectors']} ({(info['coverage'] or 0) * 100:.0f}%)" if info.get("sectors") else "Single Scene"
+                stats = [
+                    ("Category", catalog.MAP_CATEGORY_LABELS.get(info["category"], info["category"])),
+                    ("Sectors", sec_str),
+                    ("Layers", f"{len(ex_list)} extra" if ex_list else (f"Layer of {info['layer_of']}" if info.get("layer_of") else "Base Scene")),
+                    ("Local Sources", src_stat),
+                ]
+                if info.get("layer_of"):
+                    extra_rows.append(("Layer Of", info["layer_of"]))
+                if info.get("variant_of"):
+                    extra_rows.append(("Duplicate Of", info["variant_of"]))
+                if ex_list:
+                    extra_rows.append(("Extra Layers", ", ".join(ex_list[:8])))
+            elif cat == "audio":
+                if r.get("subkind") == "mapped_group":
+                    pcks = r.get("pck_paths") or []
+                    stats = [
+                        ("Audio Entries", f"{r.get('count', 0):,}"),
+                        ("SoundBanks", f"{r.get('bnk_count', 0):,} .bnk"),
+                        ("Archives", f"{len(pcks)} .pck"),
+                        ("Status", r["status"]),
+                    ]
+                    extra_rows.append(("Archives", ", ".join(Path(p).name for p in pcks[:10])))
+                else:
+                    pck_p = Path(r.get("path") or "")
+                    pck_sz = human_size(pck_p.stat().st_size) if pck_p.is_file() else r["status"]
+                    stats = [
+                        ("Container", "AKPK (.pck)"),
+                        ("Size", pck_sz),
+                        ("Location", pck_p.parent.name if pck_p else "—"),
+                        ("Extract SFX", ".bnk WEM enabled" if self.chk_basic_bnk.isChecked() else "Direct"),
+                    ]
+                    extra_rows.append(("File Path", str(pck_p)))
+            else:
+                stats = [
+                    ("Subcategory", str(r.get("subkind") or cat).replace("_", " ").title()),
+                    ("Items / Entries", str(len(r.get("children") or [])) if is_folder else r["status"]),
+                    ("Blocks", f"{len(blocks)} indexed"),
+                    ("Local Sources", src_stat),
+                ]
+            self._set_stat_cards(stats)
+
+            if cat in ("characters", "bangboo", "monsters", "npcs", "weapons"):
+                btn_lbls = {
+                    "characters": "Export Character",
+                    "bangboo": "Export Bangboo",
+                    "monsters": "Export Monster",
+                    "npcs": "Export NPC",
+                    "weapons": "Export 3D Model",
+                }
+                self.btn_basic_export1.setText(btn_lbls[cat])
+                self.btn_basic_export2.setText("Animations Only")
+                if len(mem_ids) > 1:
+                    self.btn_basic_export_group.setText(f"Family ({len(mem_ids)})")
+            elif cat == "maps":
+                self.btn_basic_export1.setText("Export Map (GLB)")
+            elif cat == "media2d":
+                sk = r.get("subkind")
+                self.btn_basic_export1.setText(
+                    "Export Sprite Pack" if sk == "sprite_pack"
+                    else "Export Spine 2D Rig" if sk == "spine"
+                    else "Export Texture2Ds"
+                )
+            elif cat == "audio":
+                self.btn_basic_export1.setText("Extract Mapped Group" if r.get("subkind") == "mapped_group" else "Unpack .pck Audio")
+            elif cat == "fonts":
+                self.btn_basic_export1.setText("Export Data Pack" if r.get("subkind") == "data_pack" else "Export All Fonts")
+
+            exp_dir = {
+                "characters": cfg.FINAL_ROOT / "Characters" / r["id"],
+                "bangboo": cfg.FINAL_ROOT / "Exports" / r["id"],
+                "monsters": cfg.FINAL_ROOT / "Exports" / "Monsters" / r["id"],
+                "npcs": cfg.FINAL_ROOT / "Exports" / "NPCs" / r["id"],
+                "weapons": cfg.FINAL_ROOT / "Exports" / ("Weapons" if r.get("category_src") == "weapons" else "Props") / r["id"],
+            }.get(cat)
+            glb_ready = None
+            if (not is_folder) and cat in ("characters", "bangboo", "monsters", "npcs", "weapons", "maps"):
+                glb_ready = catalog.find_exported_glb(r["id"], cfg.get_export_search_roots())
+
+            html_parts = [
+                "<style>"
+                "body{color:#cbd5e1;font-size:12px;margin:0;}"
+                ".box{background:#101521;border:1px solid #1f2739;border-radius:6px;padding:8px 10px;margin-bottom:8px;}"
+                ".ok{background:#0f2419;border:1px solid #1e4631;color:#86efac;}"
+                ".warn{background:#271d0f;border:1px solid #593e18;color:#fcd34d;}"
+                ".hdr{color:#94a3b8;font-size:10px;font-weight:700;text-transform:uppercase;margin-bottom:4px;}"
+                "table{width:100%;border-collapse:collapse;}"
+                "td{padding:2px 4px;vertical-align:top;}"
+                ".k{color:#64748b;width:115px;font-weight:600;}"
+                ".v{color:#e2e8f0;}"
+                ".mono{font-family:'JetBrains Mono',Consolas,monospace;font-size:11px;color:#93c5fd;}"
+                "</style>"
+            ]
+
+            if glb_ready is not None:
+                html_parts.append(
+                    f"<div class='box ok'><b>&#10003; Ready in 3D Viewer</b> &mdash; <span class='mono'>{_esc(glb_ready.name)}</span></div>"
+                )
+            elif total_blk > 0 and found_blk == total_blk:
+                html_parts.append(
+                    f"<div class='box'><b>Ready offline</b> &mdash; all {total_blk} container(s) ({_esc(human_size(blk_bytes))}) present locally.</div>"
+                )
+            elif total_blk > 0:
+                html_parts.append(
+                    f"<div class='box warn'><b>{found_blk}/{total_blk} .blk on disk</b> &mdash; missing containers auto-pull via On-Demand CDN if enabled.</div>"
+                )
+
+            bstats = vis.get("base_stats") or {}
+            if any(bstats.get(k, 0) > 0 for k in ("hp", "atk", "def", "impact")):
+                html_parts.append(
+                    "<div class='box'><div class='hdr'>Agent Base Stats (Lv.1)</div>"
+                    "<table><tr>"
+                    f"<td><span class='k'>HP</span><br><b>{bstats.get('hp', 0):,}</b></td>"
+                    f"<td><span class='k'>ATK</span><br><b>{bstats.get('atk', 0):,}</b></td>"
+                    f"<td><span class='k'>DEF</span><br><b>{bstats.get('def', 0):,}</b></td>"
+                    f"<td><span class='k'>Impact</span><br><b>{bstats.get('impact', 0):,}</b></td>"
+                    "</tr></table></div>"
+                )
+
+            if extra_rows:
+                rows_html = "".join(f"<tr><td class='k'>{_esc(k)}</td><td class='v'>{_esc(v)}</td></tr>" for k, v in extra_rows)
+                html_parts.append(f"<div class='box'><div class='hdr'>Details</div><table>{rows_html}</table></div>")
+
+            children = r.get("children") or []
+            if children:
+                ch_items = "".join(
+                    f"<li><b>{_esc(c.get('name'))}</b> <span style='color:#64748b;'>({_esc(c.get('status'))})</span></li>"
+                    for c in children[:18]
+                )
+                more = f"<div style='color:#64748b;margin-top:3px;'>... and {len(children) - 18} more</div>" if len(children) > 18 else ""
+                lbl = "Subgroup Items" if is_folder else "Skins / Variants / Companions"
+                html_parts.append(
+                    f"<div class='box'><div class='hdr'>{lbl} ({len(children)})</div>"
+                    f"<ul style='margin:2px 0 0 16px;padding:0;'>{ch_items}</ul>{more}</div>"
+                )
+
+            if r.get("samples"):
+                s_items = "".join(f"<li class='mono'>{_esc(s)}</li>" for s in r["samples"][:14])
+                html_parts.append(f"<div class='box'><div class='hdr'>Sample Assets</div><ul style='margin:2px 0 0 16px;padding:0;'>{s_items}</ul></div>")
+
+            if exp_dir and exp_dir.exists():
+                files = sorted(str(p.relative_to(exp_dir)) for p in exp_dir.rglob("*") if p.is_file())
+                if files:
+                    n_glb = sum(1 for f in files if f.lower().endswith(".glb"))
+                    n_anim = sum(1 for f in files if f.lower().endswith(".anim"))
+                    n_blend = sum(1 for f in files if f.lower().endswith(".blend"))
+                    summary = f"{len(files)} file(s): {n_glb} .glb, {n_blend} .blend, {n_anim} .anim"
+                    f_items = "".join(f"<li class='mono'>{_esc(f)}</li>" for f in files[:20])
+                    html_parts.append(
+                        f"<div class='box'><div class='hdr'>Exported Output &mdash; {_esc(summary)}</div>"
+                        f"<ul style='margin:2px 0 0 16px;padding:0;'>{f_items}</ul></div>"
+                    )
+
+            issues = r.get("issues") or []
+            if issues:
+                iss_items = "".join(f"<li>{_esc(iss)}</li>" for iss in issues)
+                html_parts.append(f"<div class='box warn'><div class='hdr'>Detected Notes</div><ul style='margin:2px 0 0 16px;padding:0;'>{iss_items}</ul></div>")
+
+            if blocks:
+                blk_preview = ", ".join(_esc(b) for b in blocks[:24])
+                tail = f" <span style='color:#64748b;'>(+{len(blocks) - 24} more)</span>" if len(blocks) > 24 else ""
+                html_parts.append(
+                    f"<div class='box'><div class='hdr'>Container Blocks ({len(blocks)})</div>"
+                    f"<div class='mono'>{blk_preview}{tail}</div></div>"
+                )
+
+            self.basic_info.setHtml("".join(html_parts))
 
         def _basic_inspect_in_advanced(self):
             r = self._selected_basic_item()
@@ -3235,7 +3848,25 @@ def launch_gui(root_path: Path):
 
         def _run_basic_export(self, title: str, fn) -> int:
             self._release_viewer_before_heavy_task("starting export")
-            dlg = QDialog(self)
+            reset_export_cancel()
+            running = [True]
+            done_rc = [1]
+
+            class _ExportProgressDialog(QDialog):
+                def reject(self_dlg):
+                    if running[0]:
+                        _req_cancel()
+                        return
+                    super().reject()
+
+                def closeEvent(self_dlg, ev):
+                    if running[0]:
+                        _req_cancel()
+                        ev.ignore()
+                        return
+                    super().closeEvent(ev)
+
+            dlg = _ExportProgressDialog(self)
             dlg.setWindowTitle(title)
             dlg.resize(760, 440)
             lay = QVBoxLayout(dlg)
@@ -3243,24 +3874,56 @@ def launch_gui(root_path: Path):
             log.setReadOnly(True)
             log.setFont(QFont("JetBrains Mono, Consolas, monospace", 10))
             lay.addWidget(log, 1)
+
+            btn_row = QHBoxLayout()
+            btn_row.addStretch()
+            btn_cancel = QPushButton("Cancel")
             btn_close = QPushButton("Close")
             btn_close.setEnabled(False)
-            btn_close.clicked.connect(dlg.accept)
-            lay.addWidget(btn_close)
-            done_rc = [1]
+            btn_row.addWidget(btn_cancel)
+            btn_row.addWidget(btn_close)
+            lay.addLayout(btn_row)
+
+            def _req_cancel():
+                if not running[0] or not btn_cancel.isEnabled():
+                    return
+                cancel_active_exports()
+                btn_cancel.setEnabled(False)
+                btn_cancel.setText("Cancelling...")
+                log.appendPlainText("\n[Cancelling active export — waiting for active step to finish...]")
 
             def _on_fin(rc: int):
+                running[0] = False
                 done_rc[0] = int(rc)
+                btn_cancel.setEnabled(False)
                 btn_close.setEnabled(True)
                 log.appendPlainText(f"\n[Done rc={rc}]")
+
+            def _on_fail(err: str):
+                running[0] = False
+                btn_cancel.setEnabled(False)
+                btn_close.setEnabled(True)
+                log.appendPlainText(f"\n[ERROR] {err}")
+
+            btn_cancel.clicked.connect(_req_cancel)
+            btn_close.clicked.connect(dlg.accept)
 
             w = BatchExportWorker(fn)
             w.log_line.connect(log.appendPlainText)
             w.finished_rc.connect(_on_fin)
-            w.failed.connect(lambda err: (btn_close.setEnabled(True), log.appendPlainText(f"\n[ERROR] {err}")))
-            self.workers.append(w)
+            w.failed.connect(_on_fail)
+            self._track_worker(w)
             w.start()
             dlg.exec()
+            try:
+                w.log_line.disconnect(log.appendPlainText)
+                w.finished_rc.disconnect(_on_fin)
+                w.failed.disconnect(_on_fail)
+            except Exception:
+                pass
+            if w.isRunning():
+                cancel_active_exports()
+                _retire_thread(w, wait_ms=3000)
             self.viewer_widget.refresh_catalog()
             self._refresh_version_badge()
             self._on_basic_item_selected()
@@ -3441,40 +4104,171 @@ def launch_gui(root_path: Path):
 
         def _refresh_version_badge(self):
             v = cfg.collect_game_version(self.game_root)
-            if v["cli_ready"]:
-                cli_tag = "CLI Ready" if cfg.is_windows() else "CLI+Wine OK"
-            elif not v["cli_exists"]:
-                cli_tag = "CLI Missing (Click to Setup)"
-            else:
-                cli_tag = "Wine Missing (Click to Setup)"
+            reg = str(v.get("cdn_region") or "global").upper()
             if v["blk_count"] == 0 and (v.get("cdn_workspace") or v.get("auto_cdn_pull")):
-                reg = str(v.get("cdn_region") or "global").upper()
-                pull_tag = "Auto-Pull ON" if v.get("auto_cdn_pull") else "Auto-Pull OFF"
-                txt = f"On-Demand CDN ({reg}) | 0 local .blk ({pull_tag}) | {cli_tag}"
+                src_txt = f"CDN ({reg}) • On-Demand"
             else:
-                cdn_tag = " (+CDN)" if v.get("auto_cdn_pull") else ""
-                txt = f"{v['platform']} | Unity {v['unity_version']} | res {v['res_revision']} | {v['blk_count']} .blk{cdn_tag} | {cli_tag}"
-            self.header_version_pill.setText(txt)
+                cdn_tag = " +CDN" if v.get("auto_cdn_pull") else ""
+                src_txt = f"{v['platform']} • {v['blk_count']:,} .blk{cdn_tag}"
+            self.status_source_pill.setText(src_txt)
+            pull_str = f"Enabled ({reg})" if v.get("auto_cdn_pull") else "Disabled"
+            self.status_source_pill.setToolTip(
+                f"Platform: {v['platform']}\n"
+                f"Unity: {v['unity_version']}  |  res_revision: {v['res_revision']}\n"
+                f"Local .blk containers: {v['blk_count']:,}\n"
+                f"On-Demand CDN Pull: {pull_str}\n"
+                f"Game Root: {v['game_root']}\n\n"
+                "Click to configure or switch Game Source"
+            )
+            if v["cli_ready"]:
+                tools_txt = "● CLI Ready" if cfg.is_windows() else "● CLI+Wine"
+                tools_color = "#86efac"
+                tools_note = "AnimeStudio.CLI is ready for extraction & asset indexing."
+            elif not v["cli_exists"]:
+                tools_txt = "● CLI Missing"
+                tools_color = "#fca5a5"
+                tools_note = "AnimeStudio.CLI is missing. Click to download/configure tools."
+            else:
+                tools_txt = "● Wine Missing"
+                tools_color = "#fcd34d"
+                tools_note = "Wine is required to run AnimeStudio.CLI on Linux/macOS. Click to setup."
+            self.status_tools_pill.setText(tools_txt)
+            self.status_tools_pill.setStyleSheet(f"color: {tools_color};")
+            self.status_tools_pill.setToolTip(f"{tools_note}\n\nClick to manage Tools & Dependencies")
+            if hasattr(self, "status_ver_lbl"):
+                self.status_ver_lbl.setText(f"v{__version__}")
 
         def show_version_dialog(self):
             ToolsManagerDialog(self.game_root, self).exec()
             self._refresh_version_badge()
 
+        def show_quick_guide_dialog(self):
+            dlg = QDialog(self)
+            dlg.setWindowTitle("OpenZenless — Quick Guide")
+            _fit_to_screen(dlg, 720, 600)
+            lay = QVBoxLayout(dlg)
+            lay.setContentsMargins(16, 14, 16, 14)
+            lay.setSpacing(10)
+
+            hdr = QHBoxLayout()
+            hdr.setSpacing(8)
+            title = QLabel("OpenZenless Quick Guide")
+            title.setStyleSheet("font-size: 16px; font-weight: 700; color: #f59e0b;")
+            ver_lbl = QLabel(f"v{__version__}")
+            ver_lbl.setStyleSheet("color: #64748b; font-size: 11px; font-weight: 600;")
+            hdr.addWidget(title)
+            hdr.addStretch()
+            hdr.addWidget(ver_lbl)
+            lay.addLayout(hdr)
+
+            view = QTextBrowser()
+            view.setOpenExternalLinks(True)
+            view.setHtml(
+                "<style>"
+                "body{color:#cbd5e1;font-size:12px;margin:0;}"
+                ".card{background-color:#111622;margin-bottom:8px;}"
+                ".st{color:#f8fafc;font-size:13px;font-weight:700;margin-bottom:4px;}"
+                ".n{color:#f59e0b;font-weight:800;}"
+                "code{background-color:#1c2334;color:#fde68a;font-family:'JetBrains Mono',Consolas,monospace;font-size:11px;padding:1px 4px;}"
+                "ul{margin:4px 0 0 18px;padding:0;}"
+                "li{margin-bottom:3px;}"
+                "table.keys{width:100%;border-collapse:collapse;margin-top:4px;}"
+                "table.keys td{padding:3px 6px;border-bottom:1px solid #1c2436;}"
+                "</style>"
+                "<table width='100%' cellspacing='0' cellpadding='10' class='card'><tr><td>"
+                "<div class='st'><span class='n'>1. </span>Pick a Game Source</div>"
+                "Open <code>&#9776; &rarr; Game Sources...</code> or click the bottom-right <b>Source Pill</b>:<ul>"
+                "<li><b>On-Demand CDN:</b> Browse immediately (0 GB upfront) and pull required <code>.blk</code> files automatically on export.</li>"
+                "<li><b>Local PC / Android:</b> Point to <code>ZenlessZoneZero Game/</code> or extracted mobile <code>files/</code>.</li>"
+                "<li><b>Bulk CDN &amp; Phone ADB:</b> Inside Game Sources, open its <code>&#9776;</code> menu to download full builds, pull via ADB, or setup tools.</li>"
+                "</ul></td></tr></table>"
+                "<table width='100%' cellspacing='0' cellpadding='10' class='card'><tr><td>"
+                "<div class='st'><span class='n'>2. </span>Browse &amp; Inspect (Basic Mode)</div><ul>"
+                "<li>Explore <b>9 categories</b> (Characters, Bangboo, Monsters, NPCs, W-Engines &amp; Props, Curated Maps, 2D Media, Audio, Fonts &amp; Data).</li>"
+                "<li>Filter with <code>Ctrl+F</code> and the type dropdown; view Enka portraits, Rank/Element/Specialty badges, Lv.1 stats, and local <code>.blk</code> sizes.</li>"
+                "<li>Click the bottom-right <b>Tools Pill</b> anytime to check or install <code>AnimeStudio.CLI</code>, <code>Wine</code>, <code>vgmstream</code>, <code>ADB</code>, or <code>Blender</code>.</li>"
+                "</ul></td></tr></table>"
+                "<table width='100%' cellspacing='0' cellpadding='10' class='card'><tr><td>"
+                "<div class='st'><span class='n'>3. </span>Export Assets</div><ul>"
+                "<li>Click the primary amber button on any item for one-click export, or <code>Export...</code> (<code>Ctrl+E</code>) for batch jobs.</li>"
+                "<li>Active exports stream live logs and can be stopped safely via <b>Cancel</b>.</li>"
+                "</ul></td></tr></table>"
+                "<table width='100%' cellspacing='0' cellpadding='10' class='card'><tr><td>"
+                "<div class='st'><span class='n'>4. </span>Native 3D Viewer</div><ul>"
+                "<li>Switch to <b>3D Viewer</b> (or click <b>3D Viewer</b> on any Basic Mode model).</li>"
+                "<li>Toolbar: <b>Toon</b> + Lighting Preset, <b>Skybox</b>, <b>Textures</b>, <b>Wire</b>, <b>Fly</b> (<code>F</code>), <b>Skeleton</b>, <b>Weapons</b>, <b>Reset</b>, <b>Screenshot</b>, and <code>Scene &#9662;</code>. Active toggles glow <b>amber</b>.</li>"
+                "<li>Camera: Drag to orbit &bull; Scroll to zoom &bull; <code>F</code> toggles Fly Cam (<code>WASD</code> / <code>Q</code> / <code>E</code> / <code>Shift</code>).</li>"
+                "</ul></td></tr></table>"
+                "<table width='100%' cellspacing='0' cellpadding='10' class='card'><tr><td>"
+                "<div class='st'><span class='n'>5. </span>Shortcuts &amp; Advanced Mode</div>"
+                "<table class='keys'>"
+                "<tr><td><code>F1</code></td><td>Open Quick Guide</td>"
+                "<td><code>Ctrl+F</code></td><td>Focus search in active tab</td></tr>"
+                "<tr><td><code>Ctrl+E</code></td><td>Open Batch Export wizard</td>"
+                "<td><code>F5</code></td><td>Refresh current view &amp; status bar</td></tr>"
+                "<tr><td><code>Backspace</code> / <code>Enter</code></td><td>Up / Open in Advanced Mode</td>"
+                "<td><code>F</code> / <code>R</code></td><td>Fly Cam / Reset Camera in 3D Viewer</td></tr>"
+                "</table></td></tr></table>"
+            )
+            lay.addWidget(view, 1)
+
+            open_docs = [False]
+            btn_row = QHBoxLayout()
+            btn_full_docs = QPushButton("Full Documentation...")
+            btn_full_docs.clicked.connect(lambda: (open_docs.__setitem__(0, True), dlg.accept()))
+            btn_ok = QPushButton("Got it")
+            btn_ok.setObjectName("primaryBtn")
+            btn_ok.clicked.connect(dlg.accept)
+            btn_row.addWidget(btn_full_docs)
+            btn_row.addStretch()
+            btn_row.addWidget(btn_ok)
+            lay.addLayout(btn_row)
+            dlg.exec()
+            if open_docs[0]:
+                self.show_docs_dialog()
+
         def show_docs_dialog(self):
             dlg = QDialog(self)
-            dlg.setWindowTitle("OpenZenless — CLI & GUI Documentation")
-            _fit_to_screen(dlg, 820, 620)
+            dlg.setWindowTitle("OpenZenless — Documentation & Guides")
+            _fit_to_screen(dlg, 920, 680)
             lay = QVBoxLayout(dlg)
-            view = QTextBrowser()
-            if cfg.DOC_FILE.exists():
-                view.setMarkdown(cfg.DOC_FILE.read_text(encoding="utf-8"))
-            else:
-                view.setPlainText("README.md not found.")
+            tabs = QTabWidget()
+            doc_pages = [
+                ("Quick Guide", cfg.APP_DIR / "docs" / "QUICK_GUIDE.md"),
+                ("Overview", cfg.DOC_FILE),
+                ("GUI Guide", cfg.APP_DIR / "docs" / "GUI.md"),
+                ("CLI Reference", cfg.APP_DIR / "docs" / "CLI.md"),
+                ("PC Guide", cfg.APP_DIR / "docs" / "PC_GUIDE.md"),
+                ("Mobile ADB", cfg.APP_DIR / "docs" / "MOBILE_EXTRACTION.md"),
+            ]
+            for label, doc_path in doc_pages:
+                view = QTextBrowser()
+                view.setOpenExternalLinks(True)
+                if doc_path.is_file():
+                    view.setMarkdown(doc_path.read_text(encoding="utf-8", errors="replace"))
+                else:
+                    view.setPlainText(f"Documentation file not found:\n{doc_path}")
+                tabs.addTab(view, label)
+            lay.addWidget(tabs, 1)
             btn_close = QPushButton("Close")
             btn_close.clicked.connect(dlg.accept)
-            lay.addWidget(view, 1)
             lay.addWidget(btn_close, alignment=Qt.AlignRight)
             dlg.exec()
+
+        def show_about_dialog(self):
+            v = cfg.collect_game_version(self.game_root)
+            QMessageBox.about(
+                self,
+                "About OpenZenless",
+                (
+                    f"<h3>OpenZenless v{__version__}</h3>"
+                    "<p>Native cross-platform Zenless Zone Zero asset explorer, extractor, and 3D viewer.</p>"
+                    f"<p><b>Source:</b> {v['platform']} ({v['blk_count']:,} .blk) • Unity {v['unity_version']}<br>"
+                    f"<b>Game Root:</b> {v['game_root']}<br>"
+                    f"<b>Output Root:</b> {cfg.FINAL_ROOT}</p>"
+                    "<p><a href='https://github.com/bcan77/OpenZenless'>github.com/bcan77/OpenZenless</a></p>"
+                ),
+            )
 
         def _populate_tree(self):
             self.tree.clear()
@@ -3560,7 +4354,42 @@ def launch_gui(root_path: Path):
 
         def rebuild_asset_map(self):
             self._release_viewer_before_heavy_task("rebuilding asset map")
-            force_full = bool(QApplication.keyboardModifiers() & Qt.ShiftModifier)
+            box = QMessageBox(self)
+            box.setWindowTitle("Asset Map & Index Maintenance")
+            box.setText("Choose how to update or verify the asset catalog indexes:")
+            box.setInformativeText(
+                "• Incremental Refresh: scans only changed/new .blk containers.\n"
+                "• Full Rescan: clears cached scan records and rebuilds from scratch.\n"
+                "• Validate & Repair: audits existing indexes and repairs leaks/deps without rescanning."
+            )
+            btn_inc = box.addButton("Incremental Refresh", QMessageBox.AcceptRole)
+            btn_full = box.addButton("Full Rescan", QMessageBox.DestructiveRole)
+            btn_val = box.addButton("Validate & Repair Indexes", QMessageBox.ActionRole)
+            btn_cancel = box.addButton("Cancel", QMessageBox.RejectRole)
+            box.setDefaultButton(btn_inc)
+            box.exec()
+            clicked = box.clickedButton()
+            if clicked is None or clicked == btn_cancel:
+                return
+            if clicked == btn_val:
+                self._run_basic_export(
+                    "Validate & Repair Asset Indexes",
+                    lambda cb: (validate_and_repair_indexes(game_root=self.game_root, fix=True, log_cb=cb), 0)[1],
+                )
+                self._reload_indexes()
+                return
+
+            has_local_blks = self.files_root.exists() and any(self.files_root.rglob("*.blk"))
+            if not has_local_blks:
+                QMessageBox.information(
+                    self,
+                    "No Local .blk Containers",
+                    "No local .blk containers were found in the active Game Source.\n\n"
+                    "Keeping the existing prebuilt/cached asset index intact.",
+                )
+                return
+
+            force_full = clicked == btn_full
             map_dir = cfg.CACHE_DIR / "asset_map"
             to_unlink = [
                 "manifest.json",
@@ -3576,16 +4405,34 @@ def launch_gui(root_path: Path):
             ]
             if force_full:
                 to_unlink.extend(["oz_index_records.jsonl", "oz_index_blk_state.json"])
+
+            backup_dir = map_dir / "_backup_prev"
+            if backup_dir.exists():
+                shutil.rmtree(backup_dir, ignore_errors=True)
+            backed_up = False
             for fname in to_unlink:
                 p = map_dir / fname
                 if p.exists():
                     try:
+                        backup_dir.mkdir(parents=True, exist_ok=True)
+                        shutil.copy2(p, backup_dir / fname)
+                        backed_up = True
                         p.unlink()
                     except OSError:
                         pass
+
             invalidate_index_cache()
-            if self.files_root.exists():
-                AssetMapDialog(self.game_root, self).exec()
+            dlg_rc = AssetMapDialog(self.game_root, self).exec()
+            if (dlg_rc != QDialog.Accepted or not has_asset_map(self.game_root)) and backed_up and backup_dir.exists():
+                for bp in backup_dir.iterdir():
+                    if bp.is_file():
+                        try:
+                            shutil.copy2(bp, map_dir / bp.name)
+                        except OSError:
+                            pass
+                invalidate_index_cache()
+                self.status.showMessage("Asset Map rebuild cancelled — restored previous index")
+            shutil.rmtree(backup_dir, ignore_errors=True)
             self._reload_indexes()
 
         def choose_root_folder(self):
@@ -3908,7 +4755,7 @@ def launch_gui(root_path: Path):
             w = BlkInspectWorker(blk_path)
             w.finished_ok.connect(self._on_blk_loaded)
             w.failed.connect(self._on_worker_error)
-            self.workers.append(w)
+            self._track_worker(w)
             w.start()
 
         def _on_blk_loaded(self, blk_str: str, rows: list, _log: str):
@@ -3932,7 +4779,7 @@ def launch_gui(root_path: Path):
             w = AssetConvertWorker(self.current_container, r["type"], r["name"])
             w.finished_ok.connect(self._on_tex_ready)
             w.failed.connect(self._on_worker_error)
-            self.workers.append(w)
+            self._track_worker(w)
             w.start()
 
         def _on_tex_ready(self, img_path: str, _log: str):
@@ -3979,6 +4826,9 @@ def launch_gui(root_path: Path):
             dlg.exec()
 
         def closeEvent(self, event):
+            cancel_active_exports()
+            for w in list(self.workers):
+                _retire_thread(w, wait_ms=2500)
             if hasattr(self, "viewer_widget"):
                 self.viewer_widget.shutdown()
             super().closeEvent(event)
@@ -4013,7 +4863,7 @@ def launch_gui(root_path: Path):
     files_root = cfg.resolve_files_root(root_path)
     if should_index and not has_asset_map(root_path) and files_root.exists():
         has_containers = any(files_root.rglob("*.blk")) or any(files_root.rglob("*.pck"))
-        if has_containers or (cfg.EXTRACTOR_ROOT / "lib").is_dir():
+        if has_containers:
             AssetMapDialog(root_path).exec()
     win = BlkExplorerWindow(root_path)
     win.show()

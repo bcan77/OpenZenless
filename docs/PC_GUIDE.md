@@ -4,13 +4,13 @@
 
 ## Supported PC Root Paths
 
-When clicking **Open Root...** or passing `--root` / `ZZZ_GAME_ROOT`, you can point OpenZenless to **any** of these folders:
+When configuring **☰ → Game Sources...** (or clicking the **Source pill** in the bottom status bar), or passing `--root` / `ZZZ_GAME_ROOT`, you can point OpenZenless to **any** of these folders:
 
 1. **HoYoPlay Install Folder**: `<InstallDir>/ZenlessZoneZero Game/`
 2. **Data Folder**: `<InstallDir>/ZenlessZoneZero Game/ZenlessZoneZero_Data/`
 3. **StreamingAssets Folder**: `<InstallDir>/ZenlessZoneZero Game/ZenlessZoneZero_Data/StreamingAssets/`
 
-OpenZenless automatically resolves `Blocks/`, `Audio/Windows/`, `ZenlessZoneZero_Data/`, and revision metadata (`psoversioncode`, `res_revision`, `data_revision`, `audio_revision`, etc.).
+OpenZenless automatically resolves `Blocks/`, `Audio/Windows/`, `ZenlessZoneZero_Data/`, and revision metadata (`psoversioncode`, `res_revision`, `data_revision`, `audio_revision`, etc.). You can also keep **Auto-pull missing `.blk` from HoYoverse CDN** enabled so any incomplete PC copy fills missing containers automatically on export.
 
 ## Typical PC Folder Layout
 

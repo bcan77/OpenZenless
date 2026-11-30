@@ -2,12 +2,13 @@
 
 This guide covers copying your own installed Android copy of **Zenless Zone Zero** (`com.HoYoverse.Nap`) onto your PC for browsing and exporting with **OpenZenless**.
 
-## Option 1: Built-In "Load from Phone (ADB)" in OpenZenless (Recommended)
+## Option 1: Built-In "Android Phone (USB / Wi-Fi ADB)" in OpenZenless (Recommended)
 
 1. Enable **Developer Options** and **USB Debugging** on your Android device, then connect via USB (accept the **"Allow USB debugging?"** prompt on the phone).
-2. Either launch OpenZenless (`./run.sh`) and click **Load from Phone (ADB)...** in the initial setup dialog (or **Open Root...** anytime), or run via CLI:
+2. Open OpenZenless (`./run.sh` on Linux/macOS or `run.bat` / `OpenZenless.exe` on Windows), open **`☰ → Game Sources... → ☰ → Android Phone (USB / Wi-Fi ADB)...`**, or run via CLI:
    ```bash
    ./run.sh pull-phone --dest ~/OpenZenless_ZZZ_Android
+   # Windows: run.bat pull-phone --dest %USERPROFILE%\OpenZenless_ZZZ_Android
    ```
 3. OpenZenless will automatically:
    - Detect the connected device and `com.HoYoverse.Nap` (or `com.miHoYo.Nap`)

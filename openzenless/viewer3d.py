@@ -3,14 +3,11 @@ from __future__ import annotations
 
 import concurrent.futures
 import ctypes
-import gc
 import io
 import json
 import math
-import os
 import re
 import struct
-import sys
 import threading
 import time
 import zlib
@@ -21,7 +18,7 @@ import numpy as np
 from PIL import Image
 from pygltflib import GLTF2
 from PySide6.QtCore import Qt, QThread, QTimer, Signal
-from PySide6.QtGui import QOpenGLContext
+from PySide6.QtGui import QAction, QOpenGLContext
 from PySide6.QtOpenGL import QOpenGLShader, QOpenGLShaderProgram
 from PySide6.QtOpenGLWidgets import QOpenGLWidget
 from PySide6.QtWidgets import (
@@ -30,10 +27,12 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QMenu,
     QPushButton,
     QSizePolicy,
     QSlider,
     QSplitter,
+    QToolButton,
     QTreeWidget,
     QTreeWidgetItem,
     QVBoxLayout,
@@ -4004,117 +4003,142 @@ class NativeViewerWidget(QWidget):
         root.setSpacing(6)
 
         bar = QHBoxLayout()
-        self.status_lbl = QLabel("Native 3D GLB Viewer — Select a Character or Map")
+        bar.setSpacing(5)
+        self.status_lbl = QLabel("3D Viewer — Select a model")
         self.status_lbl.setStyleSheet("color: #94a3b8; font-weight: 600;")
         # Long status text must never force the window wider than the screen.
         self.status_lbl.setMinimumWidth(0)
         self.status_lbl.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         bar.addWidget(self.status_lbl, 1)
 
-        if choose_output_cb is not None:
-            btn_out = QPushButton("Output Folder...")
-            btn_out.clicked.connect(choose_output_cb)
-            bar.addWidget(btn_out)
+        self.btn_toon = QPushButton("Toon")
+        self.btn_toon.setObjectName("viewerBtn")
+        self.btn_toon.setCheckable(True)
+        self.btn_toon.setChecked(True)
+        self.btn_toon.setToolTip("Toggle calibrated ZZZ Toon Shader")
+        self.btn_toon.toggled.connect(self._toggle_toon)
 
-        btn_open = QPushButton("Open .glb / .obj...")
-        btn_open.clicked.connect(self._open_file_dialog)
-        btn_refresh = QPushButton("Refresh Catalog")
-        btn_refresh.clicked.connect(self.refresh_catalog)
-        btn_reset = QPushButton("Reset Camera")
-        btn_reset.clicked.connect(lambda: self.viewport.reset_camera())
-        self.btn_unload = QPushButton("Unload")
-        self.btn_unload.setEnabled(False)
-        self.btn_unload.setToolTip("Unload current 3D scene to free RAM and GPU VRAM")
-        self.btn_unload.clicked.connect(lambda: self.unload_scene("manual"))
-        self.btn_wire = QPushButton("Wireframe")
-        self.btn_wire.setCheckable(True)
-        self.btn_wire.toggled.connect(self._toggle_wire)
-        self.btn_tex = QPushButton("Textures")
-        self.btn_tex.setCheckable(True)
-        self.btn_tex.setChecked(True)
-        self.btn_tex.toggled.connect(self._toggle_tex)
+        self.toon_preset_combo = QComboBox()
+        self.toon_preset_combo.setToolTip("Toon lighting preset calibrated from authentic ZZZ in-game WeatherConfig & LUT textures")
+        self.toon_preset_combo.addItems(list(_load_toon_presets().keys()))
+        self.toon_preset_combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.toon_preset_combo.setMinimumContentsLength(12)
+        self.toon_preset_combo.setMaximumWidth(148)
+        self.toon_preset_combo.currentTextChanged.connect(self._on_toon_preset_changed)
+
         self.btn_skybox = QPushButton("Skybox")
+        self.btn_skybox.setObjectName("viewerBtn")
         self.btn_skybox.setCheckable(True)
         self.btn_skybox.setChecked(False)
         self.btn_skybox.setToolTip("Render calibrated ZZZ atmospheric skybox (auto-enabled on maps)")
         self.btn_skybox.toggled.connect(self._toggle_skybox)
-        self.btn_fly = QPushButton("Fly Cam")
+
+        self.btn_tex = QPushButton("Textures")
+        self.btn_tex.setObjectName("viewerBtn")
+        self.btn_tex.setCheckable(True)
+        self.btn_tex.setChecked(True)
+        self.btn_tex.setToolTip("Toggle diffuse/material textures")
+        self.btn_tex.toggled.connect(self._toggle_tex)
+
+        self.btn_wire = QPushButton("Wire")
+        self.btn_wire.setObjectName("viewerBtn")
+        self.btn_wire.setCheckable(True)
+        self.btn_wire.setChecked(False)
+        self.btn_wire.setToolTip("Toggle wireframe overlay")
+        self.btn_wire.toggled.connect(self._toggle_wire)
+
+        self.btn_fly = QPushButton("Fly")
+        self.btn_fly.setObjectName("viewerBtn")
         self.btn_fly.setCheckable(True)
         self.btn_fly.setChecked(False)
         self.btn_fly.setToolTip("Toggle WASD free-look fly camera (hotkey: F, auto-enabled on maps)")
         self.btn_fly.toggled.connect(self._toggle_fly_mode)
-        self.btn_toon = QPushButton("Toon Shader")
-        self.btn_toon.setCheckable(True)
-        self.btn_toon.setChecked(True)
-        self.btn_toon.toggled.connect(self._toggle_toon)
-        self.toon_preset_combo = QComboBox()
-        self.toon_preset_combo.setToolTip("Toon lighting preset calibrated from authentic ZZZ in-game WeatherConfig & LUT textures")
-        self.toon_preset_combo.addItems(list(_load_toon_presets().keys()))
-        self.toon_preset_combo.currentTextChanged.connect(self._on_toon_preset_changed)
-        self.btn_cull = QPushButton("Culling")
-        self.btn_cull.setCheckable(True)
-        self.btn_cull.setChecked(True)
-        self.btn_cull.setToolTip("Cull sub-pixel distant objects (<1-2 px) for faster map navigation")
-        self.btn_cull.toggled.connect(self._toggle_cull)
-        self.btn_lod = QPushButton("Zoom LOD")
-        self.btn_lod.setCheckable(True)
-        self.btn_lod.setChecked(False)
-        self.btn_lod.setToolTip("Optional low-VRAM mipmap reduction when zoomed far out in Orbit mode (OFF = full native texture resolution with GPU mipmaps)")
-        self.btn_lod.toggled.connect(self._toggle_zoom_lod)
-
-        for b in (btn_open, btn_refresh, btn_reset, self.btn_unload):
-            bar.addWidget(b)
-        root.addLayout(bar)
-
-        view_bar = QHBoxLayout()
-        for b in (self.btn_wire, self.btn_tex, self.btn_skybox, self.btn_fly, self.btn_toon, self.toon_preset_combo, self.btn_cull, self.btn_lod):
-            view_bar.addWidget(b)
-        view_bar.addStretch(1)
-        self.toon_preset_combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
-        self.toon_preset_combo.setMinimumContentsLength(14)
-        root.addLayout(view_bar)
-
-        anim_bar = QHBoxLayout()
-        anim_bar.addWidget(QLabel("Animation:"))
-        self.anim_combo = QComboBox()
-        self.anim_combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
-        self.anim_combo.setMinimumContentsLength(18)
-        self.anim_combo.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
-        self.anim_combo.currentIndexChanged.connect(self._on_anim_combo_changed)
-        anim_bar.addWidget(self.anim_combo)
-
-        btn_load_anim = QPushButton("Load .anim...")
-        btn_load_anim.clicked.connect(self._open_anim_dialog)
-        anim_bar.addWidget(btn_load_anim)
-
-        self.btn_anim_play = QPushButton("Play")
-        self.btn_anim_play.setEnabled(False)
-        self.btn_anim_play.clicked.connect(self._toggle_anim_play)
-        anim_bar.addWidget(self.btn_anim_play)
-
-        self.anim_slider = QSlider(Qt.Horizontal)
-        self.anim_slider.setRange(0, 1000)
-        self.anim_slider.setEnabled(False)
-        self.anim_slider.valueChanged.connect(self._on_anim_scrub)
-        anim_bar.addWidget(self.anim_slider, 1)
-
-        self.anim_time_lbl = QLabel("0.00 / 0.00s")
-        self.anim_time_lbl.setStyleSheet("color: #94a3b8;")
-        anim_bar.addWidget(self.anim_time_lbl)
 
         self.btn_skel = QPushButton("Skeleton")
+        self.btn_skel.setObjectName("viewerBtn")
         self.btn_skel.setCheckable(True)
         self.btn_skel.setChecked(False)
+        self.btn_skel.setToolTip("Overlay rig bone hierarchy")
         self.btn_skel.toggled.connect(self._toggle_skeleton)
-        anim_bar.addWidget(self.btn_skel)
 
         self.btn_weapons = QPushButton("Weapons")
+        self.btn_weapons.setObjectName("viewerBtn")
         self.btn_weapons.setCheckable(True)
         self.btn_weapons.setChecked(True)
+        self.btn_weapons.setVisible(False)
         self.btn_weapons.setToolTip("Show or hide weapon meshes attached to the model")
         self.btn_weapons.toggled.connect(self._toggle_weapons)
-        anim_bar.addWidget(self.btn_weapons)
-        root.addLayout(anim_bar)
+
+        self.btn_reset = QPushButton("Reset")
+        self.btn_reset.setObjectName("viewerBtn")
+        self.btn_reset.setToolTip("Reset camera framing (R / Home)")
+        self.btn_reset.clicked.connect(lambda: self.viewport.reset_camera())
+
+        self.btn_screenshot = QPushButton("Screenshot")
+        self.btn_screenshot.setObjectName("viewerBtn")
+        self.btn_screenshot.setEnabled(False)
+        self.btn_screenshot.setToolTip("Save current 3D viewport render as PNG")
+        self.btn_screenshot.clicked.connect(self._save_screenshot)
+
+        self.btn_scene_menu = QToolButton()
+        self.btn_scene_menu.setObjectName("sceneMenuBtn")
+        self.btn_scene_menu.setText("Scene ▾")
+        self.btn_scene_menu.setPopupMode(QToolButton.InstantPopup)
+        self.btn_scene_menu.setToolTip("Open files, refresh catalog, performance options & unload")
+
+        scene_menu = QMenu(self.btn_scene_menu)
+        act_open = QAction("Open .glb / .obj...", scene_menu)
+        act_open.triggered.connect(self._open_file_dialog)
+        scene_menu.addAction(act_open)
+        act_anim = QAction("Load .anim...", scene_menu)
+        act_anim.triggered.connect(self._open_anim_dialog)
+        scene_menu.addAction(act_anim)
+        act_refresh = QAction("Refresh Catalog", scene_menu)
+        act_refresh.triggered.connect(self.refresh_catalog)
+        scene_menu.addAction(act_refresh)
+        if choose_output_cb is not None:
+            act_out = QAction("Output Folder...", scene_menu)
+            act_out.triggered.connect(choose_output_cb)
+            scene_menu.addAction(act_out)
+
+        scene_menu.addSeparator()
+        self.act_cull = QAction("Distance Culling", scene_menu)
+        self.act_cull.setCheckable(True)
+        self.act_cull.setChecked(True)
+        self.act_cull.setToolTip("Cull sub-pixel distant objects (<1-2 px) for faster map navigation")
+        self.act_cull.toggled.connect(self._toggle_cull)
+        scene_menu.addAction(self.act_cull)
+
+        self.act_lod = QAction("Zoom LOD (Low VRAM)", scene_menu)
+        self.act_lod.setCheckable(True)
+        self.act_lod.setChecked(False)
+        self.act_lod.setToolTip("Optional low-VRAM mipmap reduction when zoomed far out in Orbit mode")
+        self.act_lod.toggled.connect(self._toggle_zoom_lod)
+        scene_menu.addAction(self.act_lod)
+
+        scene_menu.addSeparator()
+        self.act_unload = QAction("Unload Scene", scene_menu)
+        self.act_unload.setEnabled(False)
+        self.act_unload.setToolTip("Unload current 3D scene to free RAM and GPU VRAM")
+        self.act_unload.triggered.connect(lambda: self.unload_scene("manual"))
+        scene_menu.addAction(self.act_unload)
+
+        self.btn_scene_menu.setMenu(scene_menu)
+        for w in (
+            self.btn_toon,
+            self.toon_preset_combo,
+            self.btn_skybox,
+            self.btn_tex,
+            self.btn_wire,
+            self.btn_fly,
+            self.btn_skel,
+            self.btn_weapons,
+            self.btn_reset,
+            self.btn_screenshot,
+            self.btn_scene_menu,
+        ):
+            bar.addWidget(w)
+        root.addLayout(bar)
 
         splitter = QSplitter(Qt.Horizontal)
         left = QWidget()
@@ -4131,11 +4155,51 @@ class NativeViewerWidget(QWidget):
         left_lay.addWidget(self.tree, 1)
         left.setMaximumWidth(320)
 
+        right_pane = QWidget()
+        right_lay = QVBoxLayout(right_pane)
+        right_lay.setContentsMargins(0, 0, 0, 0)
+        right_lay.setSpacing(4)
+
         self.viewport = GLBViewport()
         self.viewport._stats_cb = self._on_render_stats
         self.viewport._fly_mode_cb = self._on_fly_mode_hotkey
+        right_lay.addWidget(self.viewport, 1)
+
+        self.anim_bar_widget = QWidget()
+        anim_bar = QHBoxLayout(self.anim_bar_widget)
+        anim_bar.setContentsMargins(2, 2, 2, 0)
+        anim_bar.setSpacing(6)
+        self.btn_anim_play = QPushButton("Play")
+        self.btn_anim_play.setEnabled(False)
+        self.btn_anim_play.clicked.connect(self._toggle_anim_play)
+        anim_bar.addWidget(self.btn_anim_play)
+
+        self.anim_combo = QComboBox()
+        self.anim_combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.anim_combo.setMinimumContentsLength(18)
+        self.anim_combo.setMinimumWidth(180)
+        self.anim_combo.currentIndexChanged.connect(self._on_anim_combo_changed)
+        anim_bar.addWidget(self.anim_combo)
+
+        self.anim_slider = QSlider(Qt.Horizontal)
+        self.anim_slider.setRange(0, 1000)
+        self.anim_slider.setEnabled(False)
+        self.anim_slider.valueChanged.connect(self._on_anim_scrub)
+        anim_bar.addWidget(self.anim_slider, 1)
+
+        self.anim_time_lbl = QLabel("0.00 / 0.00s")
+        self.anim_time_lbl.setStyleSheet("color: #94a3b8;")
+        anim_bar.addWidget(self.anim_time_lbl)
+
+        btn_load_anim = QPushButton("Load .anim...")
+        btn_load_anim.clicked.connect(self._open_anim_dialog)
+        anim_bar.addWidget(btn_load_anim)
+
+        self.anim_bar_widget.setVisible(False)
+        right_lay.addWidget(self.anim_bar_widget)
+
         splitter.addWidget(left)
-        splitter.addWidget(self.viewport)
+        splitter.addWidget(right_pane)
         splitter.setStretchFactor(1, 1)
         root.addWidget(splitter, 1)
 
@@ -4249,11 +4313,13 @@ class NativeViewerWidget(QWidget):
             return
         lod_div = 1 << max(0, int(st.get("tex_lod", 0)))
         gpu = st.get("gpu") or self.viewport._gpu_renderer
-        gpu_tag = f" • {gpu}" if gpu else ""
         self.status_lbl.setText(
             f"{sc.source_path.name} • {st['drawn']:,}/{st['total']:,} meshes • "
-            f"{sc.triangle_count:,} tris • tex 1/{lod_div}x{gpu_tag} • "
-            f"WASD: Move • Q/E: Up/Down • Shift: Fast • F: Fly/Orbit • Drag: Look/Orbit"
+            f"{sc.triangle_count:,} tris • tex 1/{lod_div}x"
+        )
+        gpu_line = f"Renderer: {gpu}\n" if gpu else ""
+        self.status_lbl.setToolTip(
+            f"{gpu_line}Controls: WASD Move • Q/E Up/Down • Shift Fast • F Fly/Orbit • Drag Look/Orbit"
         )
 
     def _open_file_dialog(self):
@@ -4262,6 +4328,29 @@ class NativeViewerWidget(QWidget):
         )
         if f:
             self.load_model(Path(f))
+
+    def _save_screenshot(self):
+        sc = self.viewport.scene
+        if sc is None:
+            return
+        default_dir = cfg.FINAL_ROOT
+        default_name = f"{sc.source_path.stem}_screenshot.png"
+        out_p, _ = QFileDialog.getSaveFileName(
+            self,
+            "Save 3D Viewer Screenshot",
+            str(default_dir / default_name),
+            "PNG Image (*.png)",
+        )
+        if not out_p:
+            return
+        if not out_p.lower().endswith(".png"):
+            out_p += ".png"
+        self.viewport.repaint()
+        img = self.viewport.grabFramebuffer()
+        if img.isNull() or not img.save(out_p, "PNG"):
+            self.status_lbl.setText(f"Failed to save screenshot to {out_p}")
+            return
+        self.status_lbl.setText(f"Saved screenshot ({img.width()}×{img.height()}) -> {Path(out_p).name}")
 
     def refresh_catalog(self):
         self.tree.clear()
@@ -4358,7 +4447,10 @@ class NativeViewerWidget(QWidget):
             self._anim_clip = None
             if self.viewport.clear_scene():
                 _release_os_memory()
-        self.btn_unload.setEnabled(False)
+        self.btn_screenshot.setEnabled(False)
+        self.act_unload.setEnabled(False)
+        self.btn_weapons.setVisible(False)
+        self.anim_bar_widget.setVisible(False)
         self._load_generation += 1
         gen = self._load_generation
         self.status_lbl.setText(f"Loading {path.name}...")
@@ -4391,14 +4483,18 @@ class NativeViewerWidget(QWidget):
         self.anim_slider.setEnabled(False)
         self.anim_slider.setValue(0)
         self.anim_time_lbl.setText("0.00 / 0.00s")
-        self.btn_weapons.setEnabled(True)
-        self.btn_unload.setEnabled(False)
+        self.anim_bar_widget.setVisible(False)
+        self.btn_weapons.setVisible(False)
+        self.btn_weapons.setEnabled(False)
+        self.btn_screenshot.setEnabled(False)
+        self.act_unload.setEnabled(False)
         had = self.viewport.clear_scene()
         if had or worker_running:
             _release_os_memory()
         if had:
             name = self._last_model_path.name if self._last_model_path is not None else "3D scene"
-            self.status_lbl.setText(f"Unloaded {name} (freed RAM/VRAM) — select a model to view")
+            self.status_lbl.setText(f"Unloaded {name} — select a model")
+            self.status_lbl.setToolTip("")
         return had
 
     def shutdown(self):
@@ -4428,6 +4524,7 @@ class NativeViewerWidget(QWidget):
             anim_files.extend(sorted(model_path.parent.glob("*.anim")))
         seen_paths: set[Path] = set()
         seen_stems: set[str] = set()
+        added = 0
         for af in anim_files:
             rp = af.resolve()
             sl = af.stem.lower()
@@ -4436,7 +4533,9 @@ class NativeViewerWidget(QWidget):
             seen_paths.add(rp)
             seen_stems.add(sl)
             self.anim_combo.addItem(af.stem, str(af))
+            added += 1
         self.anim_combo.blockSignals(False)
+        self.anim_bar_widget.setVisible(added > 0)
 
     def _open_anim_dialog(self):
         start_dir = str(self.viewport.scene.source_path.parent) if self.viewport.scene else str(cfg.FINAL_ROOT)
@@ -4474,6 +4573,7 @@ class NativeViewerWidget(QWidget):
         except Exception as e:
             self.status_lbl.setText(f"Failed to load .anim {path.name}: {e}")
             return
+        self.anim_bar_widget.setVisible(True)
         self._anim_clip = clip
         self.viewport.set_animation(clip)
         self.btn_anim_play.setEnabled(True)
@@ -4549,9 +4649,11 @@ class NativeViewerWidget(QWidget):
         self.btn_fly.setChecked(is_map)
         self.btn_fly.blockSignals(False)
         self.viewport.set_scene(scene)
-        self.btn_unload.setEnabled(True)
+        self.btn_screenshot.setEnabled(True)
+        self.act_unload.setEnabled(True)
         self.viewport.setFocus()
         has_wpn = any(sm.is_weapon for sm in scene.submeshes)
+        self.btn_weapons.setVisible(has_wpn)
         self.btn_weapons.setEnabled(has_wpn)
         self.btn_weapons.blockSignals(True)
         self.btn_weapons.setChecked(has_wpn)
@@ -4559,9 +4661,12 @@ class NativeViewerWidget(QWidget):
         self.viewport.show_weapons = has_wpn
         self.viewport.update()
         self._populate_anim_combo(scene.source_path)
-        gpu_tag = f" • {self.viewport._gpu_renderer}" if self.viewport._gpu_renderer else ""
+        gpu = self.viewport._gpu_renderer
         self.status_lbl.setText(
             f"{scene.source_path.name} • {len(scene.submeshes)} meshes • "
-            f"{scene.triangle_count:,} tris • {scene.vertex_count:,} verts{gpu_tag} • "
-            f"WASD: Move • Q/E: Up/Down • Shift: Fast • F: Fly/Orbit • Drag: Look/Orbit"
+            f"{scene.triangle_count:,} tris • {scene.vertex_count:,} verts"
+        )
+        gpu_line = f"Renderer: {gpu}\n" if gpu else ""
+        self.status_lbl.setToolTip(
+            f"{gpu_line}Controls: WASD Move • Q/E Up/Down • Shift Fast • F Fly/Orbit • Drag Look/Orbit"
         )
