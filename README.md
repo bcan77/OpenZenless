@@ -39,7 +39,7 @@
 ---
 
 > [!WARNING]
-> **RELEASE NOTES:** OpenZenless is under active development and may not work out of the box on every system. Native Windows support is **AVAILABLE** (not yet verified across all hardware configurations and targeted for full official support in **0.5.0-V1PR**); the primary development target is **Linux** (with automatic `Wine` management for `AnimeStudio.CLI.exe`).
+> **RELEASE NOTES:** OpenZenless is under active development and may not work out of the box on every system. This repo aims to fully support all platforms with our updates, but it's really hard to verify every type of device as a solo developer. Please take your time to report issues in the "Issues" tab so we can get this tool accesible for everyone!
 
 ---
 
