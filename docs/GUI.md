@@ -10,6 +10,8 @@
   - **Output Folder...**: Change the destination root scanned for exports and `.glb` models.
   - **Quick Guide (F1)**: Opens the concise built-in 5-step walkthrough & keyboard shortcut card.
   - **Documentation & Guides...**: Browse `Quick Guide`, `Overview`, `GUI Guide`, `CLI Reference`, `PC Guide`, and `Mobile ADB` in a tabbed viewer.
+  - **Auto Error Reporting**: Toggle automatic capture & reporting prompts for uncaught Python/worker/fatal Qt errors (enabled by default).
+  - **Report Bug & Crash Logs...**: Inspect saved redacted crash logs (home paths and OS usernames are scrubbed automatically), copy Markdown reports, or open a pre-filled GitHub Issue with one click.
   - **About OpenZenless**: Displays active build and environment info.
 
 ## Bottom Status Bar
@@ -21,7 +23,7 @@
 
 ## Basic Mode (`Ctrl+F` focuses category search)
 1. Pick any of the **9 Categories**:
-   - **Characters** (playable families with skins, alt forms, companions, attachment counts, and signature W-Engine search)
+   - **Characters** (multi-level families grouping base Agents, skins, alt forms, personas like **Sunbringer(s)**, companions, attachment counts, and signature W-Engine search; auto-supports ZZZ 3.4+ `Res.dat` schemas)
    - **Bangboo**
    - **Monsters & Bosses** (Boss / Elite / Regular Enemy / Animated filters)
    - **NPCs** (Named / Bangboo / Combat / Interactables & Markers / Numeric filters)

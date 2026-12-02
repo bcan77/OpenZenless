@@ -12,8 +12,9 @@ A 60-second walkthrough of the essentials so you can browse, preview in 3D, and 
 ## 2. Browse & Inspect in Basic Mode
 - Pick any of the **9 categories** on the left (**Characters**, **Bangboo**, **Monsters & Bosses**, **NPCs**, **W-Engines & Props**, **Curated Maps**, **UI, Sprites & Spine 2D**, **Audio**, **Fonts & Game Data**).
 - Press **`Ctrl+F`** to filter by name, ID, skin, or signature W-Engine, and refine with the category dropdown.
-- Circular portraits, rank/element/specialty badges, Lv.1 stats, dependency `.blk` disk sizes, and export readiness load automatically in the right inspector.
+- Circular portraits (with local/bundled fallbacks for Proxies, ZZZ 3.4+ Agents, and Storyteller/upcoming models), rank/element/specialty badges, Lv.1 stats, dependency `.blk` disk sizes, and export readiness load automatically in the right inspector.
 - Click the **Source Pill** or **Tools Pill** in the bottom status bar anytime for quick environment status & setup.
+- Unexpected crashes or worker failures are automatically scrubbed of local paths/usernames and saved via **Auto Error Reporting** (`☰ → Report Bug & Crash Logs...`) with one-click GitHub Issue submission.
 
 ## 3. Export Assets
 - **Single-Item Export:** Select an item in **Basic Mode** and click the primary amber action button (e.g. **Export Character**, **Export Map (GLB)**, **Export 3D Model**, **Unpack `.pck` Audio**).

@@ -9,7 +9,7 @@ import sys
 import threading
 from pathlib import Path
 
-from . import __version__, catalog, cdn_downloader, config as cfg, portraits
+from . import __version__, catalog, cdn_downloader, config as cfg, error_reporting, portraits
 from .adb_import import (
     adb_connect_wireless,
     detect_remote_files_dir,
@@ -78,8 +78,8 @@ except Exception as _viewer_exc:
 
 
 def launch_gui(root_path: Path):
-    from PySide6.QtCore import QObject, QSize, Qt, QThread, Signal
-    from PySide6.QtGui import QAction, QColor, QFont, QGuiApplication, QIcon, QKeySequence, QPainter, QPainterPath, QPixmap, QShortcut
+    from PySide6.QtCore import QObject, QSize, Qt, QThread, QUrl, Signal
+    from PySide6.QtGui import QAction, QColor, QDesktopServices, QFont, QGuiApplication, QIcon, QKeySequence, QPainter, QPainterPath, QPixmap, QShortcut
     from PySide6.QtWidgets import (
         QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QFileDialog, QFormLayout,
         QFrame, QGridLayout, QGroupBox, QHBoxLayout, QHeaderView, QLabel, QLineEdit,
@@ -116,6 +116,9 @@ def launch_gui(root_path: Path):
     class _PortraitSignals(QObject):
         catalog_ready = Signal(object)
         image_ready = Signal(str, str)
+
+    class _ErrorReportSignals(QObject):
+        report_ready = Signal(dict)
 
     def _esc(val: object) -> str:
         return str(val or "").replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
@@ -2110,7 +2113,205 @@ def launch_gui(root_path: Path):
             cfg.save_user_config({"game_root": str(p)})
             self.accept()
 
+    def _open_crash_folder():
+        cfg.CRASH_REPORTS_DIR.mkdir(parents=True, exist_ok=True)
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(cfg.CRASH_REPORTS_DIR)))
+
+    def _copy_and_open_github(markdown_text: str, gh_url: str, btn: QPushButton | None = None):
+        cb = QApplication.clipboard()
+        if cb is not None:
+            cb.setText(markdown_text)
+        QDesktopServices.openUrl(QUrl(gh_url))
+        if btn is not None:
+            btn.setText("Opened GitHub (Copied!)")
+
+    class ErrorReportDialog(QDialog):
+        def __init__(self, report: dict, parent=None):
+            super().__init__(parent)
+            self.report = report
+            self.setWindowTitle("OpenZenless — Unexpected Error Report")
+            _fit_to_screen(self, 740, 560)
+            lay = QVBoxLayout(self)
+            lay.setContentsMargins(14, 14, 14, 14)
+            lay.setSpacing(10)
+
+            banner = QFrame()
+            banner.setStyleSheet(
+                "QFrame { background-color: #1d1520; border: 1px solid #ef4444; border-radius: 8px; }"
+            )
+            b_lay = QVBoxLayout(banner)
+            b_lay.setContentsMargins(12, 10, 12, 10)
+            b_lay.setSpacing(4)
+            ttl = QLabel(str(report.get("title") or "Unexpected Error"))
+            ttl.setWordWrap(True)
+            ttl.setStyleSheet("color: #fca5a5; font-size: 14px; font-weight: 700; border: none; background: transparent;")
+            b_lay.addWidget(ttl)
+            md_path = str(report.get("md_path") or "")
+            note_txt = (
+                "An automatic redacted crash report was saved locally (home directory & username scrubbed)."
+                + (f"\nSaved to: {md_path}" if md_path else "")
+            )
+            sub = QLabel(note_txt)
+            sub.setWordWrap(True)
+            sub.setStyleSheet("color: #cbd5e1; font-size: 11px; border: none; background: transparent;")
+            b_lay.addWidget(sub)
+            lay.addWidget(banner)
+
+            self.preview = QPlainTextEdit()
+            self.preview.setReadOnly(True)
+            self.preview.setFont(QFont("Monospace", 9))
+            self.preview.setPlainText(str(report.get("markdown") or error_reporting.format_report_markdown(report)))
+            lay.addWidget(self.preview, 1)
+
+            self.chk_auto = QCheckBox("Auto-open this dialog on unexpected errors")
+            self.chk_auto.setChecked(cfg.is_auto_error_reporting_enabled())
+            self.chk_auto.toggled.connect(cfg.set_auto_error_reporting)
+            lay.addWidget(self.chk_auto)
+
+            btn_row = QHBoxLayout()
+            self.btn_github = QPushButton("Report on GitHub")
+            self.btn_github.setObjectName("primaryBtn")
+            self.btn_github.setToolTip("Copies full report to clipboard and opens a pre-filled GitHub Issue")
+            self.btn_github.clicked.connect(
+                lambda: _copy_and_open_github(
+                    self.preview.toPlainText(),
+                    str(self.report.get("github_url") or cfg.GITHUB_ISSUES_URL),
+                    self.btn_github,
+                )
+            )
+            self.btn_copy = QPushButton("Copy Report")
+            self.btn_copy.clicked.connect(self._copy_report)
+            self.btn_folder = QPushButton("Open Crash Folder")
+            self.btn_folder.clicked.connect(_open_crash_folder)
+            self.btn_close = QPushButton("Close")
+            self.btn_close.clicked.connect(self.accept)
+            btn_row.addWidget(self.btn_github)
+            btn_row.addWidget(self.btn_copy)
+            btn_row.addWidget(self.btn_folder)
+            btn_row.addStretch()
+            btn_row.addWidget(self.btn_close)
+            lay.addLayout(btn_row)
+
+        def _copy_report(self):
+            cb = QApplication.clipboard()
+            if cb is not None:
+                cb.setText(self.preview.toPlainText())
+            self.btn_copy.setText("Copied!")
+
+    class CrashReportsDialog(QDialog):
+        def __init__(self, parent=None):
+            super().__init__(parent)
+            self.setWindowTitle("OpenZenless — Report Bug & Crash Logs")
+            _fit_to_screen(self, 860, 600)
+            lay = QVBoxLayout(self)
+            lay.setContentsMargins(14, 14, 14, 14)
+            lay.setSpacing(10)
+
+            top_row = QHBoxLayout()
+            hdr = QLabel("Captured Crash & Error Logs (home directories and usernames automatically scrubbed)")
+            hdr.setStyleSheet("color: #cbd5e1; font-size: 12px; font-weight: 600;")
+            self.chk_auto = QCheckBox("Enable Auto Error Reporting")
+            self.chk_auto.setChecked(cfg.is_auto_error_reporting_enabled())
+            self.chk_auto.toggled.connect(cfg.set_auto_error_reporting)
+            top_row.addWidget(hdr, 1)
+            top_row.addWidget(self.chk_auto)
+            lay.addLayout(top_row)
+
+            split = QSplitter(Qt.Horizontal)
+            self.report_list = QListWidget()
+            self.report_list.currentRowChanged.connect(self._on_select)
+            self.preview = QPlainTextEdit()
+            self.preview.setReadOnly(True)
+            self.preview.setFont(QFont("Monospace", 9))
+            split.addWidget(self.report_list)
+            split.addWidget(self.preview)
+            split.setStretchFactor(0, 1)
+            split.setStretchFactor(1, 2)
+            lay.addWidget(split, 1)
+
+            btn_row = QHBoxLayout()
+            self.btn_report_sel = QPushButton("Report Selected on GitHub")
+            self.btn_report_sel.setObjectName("primaryBtn")
+            self.btn_report_sel.clicked.connect(self._report_selected)
+            self.btn_new_bug = QPushButton("New Bug Report (GitHub)")
+            self.btn_new_bug.clicked.connect(self._new_bug_report)
+            self.btn_copy = QPushButton("Copy")
+            self.btn_copy.clicked.connect(self._copy_preview)
+            self.btn_folder = QPushButton("Open Folder")
+            self.btn_folder.clicked.connect(_open_crash_folder)
+            self.btn_clear = QPushButton("Clear Logs")
+            self.btn_clear.clicked.connect(self._clear_logs)
+            self.btn_close = QPushButton("Close")
+            self.btn_close.clicked.connect(self.accept)
+            btn_row.addWidget(self.btn_report_sel)
+            btn_row.addWidget(self.btn_new_bug)
+            btn_row.addWidget(self.btn_copy)
+            btn_row.addWidget(self.btn_folder)
+            btn_row.addWidget(self.btn_clear)
+            btn_row.addStretch()
+            btn_row.addWidget(self.btn_close)
+            lay.addLayout(btn_row)
+
+            self._reports: list[dict] = []
+            self._reload_list()
+
+        def _reload_list(self):
+            self._reports = error_reporting.list_crash_reports(limit=30)
+            self.report_list.clear()
+            for rep in self._reports:
+                ts = str(rep.get("timestamp") or "").replace(" UTC", "")
+                ctx = str(rep.get("context") or "runtime")
+                ttl = str(rep.get("title") or "Unexpected Error")
+                self.report_list.addItem(QListWidgetItem(f"[{ts}] ({ctx}) {ttl[:60]}"))
+            if self._reports:
+                self.report_list.setCurrentRow(0)
+                self.btn_report_sel.setEnabled(True)
+                self.btn_copy.setEnabled(True)
+            else:
+                self.preview.setPlainText(
+                    "No crash reports recorded yet.\n\n"
+                    "Click 'New Bug Report (GitHub)' to submit diagnostics or feature feedback directly."
+                )
+                self.btn_report_sel.setEnabled(False)
+                self.btn_copy.setEnabled(False)
+
+        def _on_select(self, row: int):
+            if 0 <= row < len(self._reports):
+                rep = self._reports[row]
+                self.preview.setPlainText(str(rep.get("markdown") or error_reporting.format_report_markdown(rep)))
+
+        def _report_selected(self):
+            row = self.report_list.currentRow()
+            if 0 <= row < len(self._reports):
+                rep = self._reports[row]
+                _copy_and_open_github(
+                    self.preview.toPlainText(),
+                    str(rep.get("github_url") or error_reporting.build_github_issue_url(rep)),
+                    self.btn_report_sel,
+                )
+
+        def _new_bug_report(self):
+            rep = error_reporting.capture_error_report(
+                title="Bug Report",
+                message="Describe what happened and steps to reproduce:",
+                context="manual",
+                save=False,
+            )
+            _copy_and_open_github(rep["markdown"], rep["github_url"], self.btn_new_bug)
+
+        def _copy_preview(self):
+            cb = QApplication.clipboard()
+            if cb is not None:
+                cb.setText(self.preview.toPlainText())
+            self.btn_copy.setText("Copied!")
+
+        def _clear_logs(self):
+            error_reporting.clear_crash_reports()
+            self._reload_list()
+
     class BlkExplorerWindow(QMainWindow):
+        _ErrorReportDialog = ErrorReportDialog
+        _CrashReportsDialog = CrashReportsDialog
         def __init__(self, initial_root: Path):
             super().__init__()
             self.setWindowTitle("OpenZenless — ZZZ Proprietary File Explorer")
@@ -2141,10 +2342,13 @@ def launch_gui(root_path: Path):
             self.basic_all_items: list[dict] = []
 
             self.portrait_store = portraits.get_portrait_store()
+            self.portrait_store.set_game_root(self.game_root)
             self.portrait_catalog = self.portrait_store.load_cached_catalog()
             self._pix_cache: dict[tuple[str, int, str], QPixmap] = {}
             self._url_tree_items: dict[str, list[QTreeWidgetItem]] = {}
             self._selected_portrait_url: str = ""
+            self._closing_app = False
+            self._err_dialog_open = False
             self.portrait_sigs = _PortraitSignals(self)
             self.portrait_sigs.catalog_ready.connect(self._on_portrait_catalog_ready)
             self.portrait_sigs.image_ready.connect(self._on_portrait_image_ready)
@@ -2256,6 +2460,16 @@ def launch_gui(root_path: Path):
             self.act_docs = QAction("Documentation && Guides...", self)
             self.act_docs.triggered.connect(self.show_docs_dialog)
             more_menu.addAction(self.act_docs)
+            more_menu.addSeparator()
+            self.act_auto_error_report = QAction("Auto Error Reporting", self)
+            self.act_auto_error_report.setCheckable(True)
+            self.act_auto_error_report.setChecked(cfg.is_auto_error_reporting_enabled())
+            self.act_auto_error_report.toggled.connect(self._toggle_auto_error_reporting)
+            more_menu.addAction(self.act_auto_error_report)
+            self.act_crash_reports = QAction("Report Bug && Crash Logs...", self)
+            self.act_crash_reports.triggered.connect(self.show_crash_reports_dialog)
+            more_menu.addAction(self.act_crash_reports)
+            more_menu.addSeparator()
             self.act_about = QAction("About OpenZenless", self)
             self.act_about.triggered.connect(self.show_about_dialog)
             more_menu.addAction(self.act_about)
@@ -2424,6 +2638,7 @@ def launch_gui(root_path: Path):
 
         def _switch_mode(self, idx: int):
             prev_idx = self.mode_stack.currentIndex()
+            error_reporting.record_breadcrumb(f"Switch tab -> {('Basic', 'Advanced', '3D Viewer')[idx]}")
             if prev_idx == 2 and idx != 2 and hasattr(self, "viewer_widget"):
                 self.viewer_widget.unload_scene("left 3D Viewer")
             self.mode_stack.setCurrentIndex(idx)
@@ -2795,11 +3010,19 @@ def launch_gui(root_path: Path):
         def _on_portrait_catalog_ready(self, new_cat):
             self.portrait_catalog = new_cat
             self._pix_cache.clear()
+
+            def _iter_nodes(item: QTreeWidgetItem):
+                yield item
+                for j in range(item.childCount()):
+                    yield from _iter_nodes(item.child(j))
+
             for i in range(self.basic_tree.topLevelItemCount()):
                 top = self.basic_tree.topLevelItem(i)
-                for node in [top, *(top.child(j) for j in range(top.childCount()))]:
+                for node in _iter_nodes(top):
                     r = node.data(0, Qt.UserRole)
-                    if not isinstance(r, dict) or r.get("is_folder") or r.get("cat") not in ("characters", "weapons"):
+                    if not isinstance(r, dict):
+                        continue
+                    if (r.get("is_folder") and not r.get("is_group_container")) or r.get("cat") not in ("characters", "weapons"):
                         continue
                     vis = self._resolve_item_visual(r)
                     pix, url = self._pixmap_for_visual(vis, r.get("name", "?"), 26)
@@ -2905,67 +3128,133 @@ def launch_gui(root_path: Path):
                 oz_chars = load_oz_character_index()
                 if oz_chars:
                     families = catalog.build_character_tree(oz_chars, include_bangboo=False)
-                    for grp in families:
-                        pinfo = grp["primary_info"]
-                        pid = grp["primary_id"]
-                        p_name = self.char_names.get(pid) or grp["display"]
-                        has_glb = catalog.find_exported_glb(pid, glb_roots) is not None
-                        child_rows: list[dict] = []
-                        child_search_tokens: list[str] = []
-                        for cinfo in grp["children"]:
-                            cid = cinfo["id"]
-                            cname = self.char_names.get(cid) or cinfo["short_label"]
+
+                    def _build_char_tree_rows(
+                        nodes: list[dict],
+                        family_display: str,
+                        prefer_tree_label: bool = False,
+                    ) -> tuple[list[dict], list[str], list[str]]:
+                        rows_out: list[dict] = []
+                        tokens_out: list[str] = []
+                        ids_out: list[str] = []
+                        for node in nodes:
+                            cid = node["id"]
+                            sub_rows, sub_toks, sub_ids = _build_char_tree_rows(
+                                node.get("tree_children") or [],
+                                family_display,
+                                prefer_tree_label=prefer_tree_label,
+                            )
+                            fallback_lbl = node.get("tree_label") or node["short_label"]
+                            cname = fallback_lbl if prefer_tree_label else (self.char_names.get(cid) or fallback_lbl)
                             c_glb = catalog.find_exported_glb(cid, glb_roots) is not None
-                            c_st = catalog.char_status_text(cinfo) + (" • GLB Ready" if c_glb else "")
-                            c_blks = [b for b in [oz_chars[cid].get("prefab_blk", ""), *(oz_chars[cid].get("mesh_blks") or [])] if b]
-                            child_search_tokens.extend([cname.lower(), cinfo["display"].lower(), cid.lower()])
-                            child_rows.append({
+                            c_st = catalog.char_status_text(node)
+                            if sub_rows:
+                                c_st = f"{c_st} • {len(sub_rows)} sub"
+                            if c_glb:
+                                c_st = f"{c_st} • GLB Ready"
+                            rec = oz_chars.get(cid) or {}
+                            c_blks = [b for b in [rec.get("prefab_blk", ""), *(rec.get("mesh_blks") or [])] if b]
+                            node_toks = [cname.lower(), node["display"].lower(), cid.lower(), family_display.lower()]
+                            full_nm = catalog.char_full_name(cid)
+                            if full_nm:
+                                node_toks.append(full_nm.lower())
+                            sig_sub = catalog.get_agent_signature_wengine(cid)
+                            if sig_sub:
+                                node_toks.extend([sig_sub[0].lower(), sig_sub[1].lower()])
+                            all_node_toks = node_toks + sub_toks
+                            desc_ids = [cid, *sub_ids]
+                            rows_out.append({
                                 "cat": "characters",
                                 "name": cname,
                                 "status": c_st,
                                 "id": cid,
                                 "blocks": c_blks,
-                                "kind_key": cinfo["kind"],
-                                "issues": cinfo["issues"],
-                                "info": cinfo,
-                                "search_extra": f"{p_name.lower()} {cinfo['display'].lower()}",
+                                "kind_key": node["kind"],
+                                "role": "agent",
+                                "issues": node["issues"],
+                                "info": node,
+                                "children": sub_rows,
+                                "family_member_ids": desc_ids if len(desc_ids) > 1 else [],
+                                "search_extra": " ".join(all_node_toks),
                             })
-                        stat_parts = [catalog.CHAR_KIND_LABELS.get(pinfo["kind"], pinfo["kind"])]
-                        if grp["skin_count"]:
-                            stat_parts.append(f"{grp['skin_count']} skin{'s' if grp['skin_count'] > 1 else ''}")
-                        if grp["alt_count"]:
-                            stat_parts.append(f"{grp['alt_count']} alt")
-                        if grp["companion_count"]:
-                            stat_parts.append(f"{grp['companion_count']} comp")
-                        if grp["attachment_count"]:
-                            stat_parts.append(f"{grp['attachment_count']} wpn/part")
-                        if pinfo["anim_count"]:
-                            stat_parts.append(f"{pinfo['anim_count']} anims")
-                        if has_glb:
-                            stat_parts.append("GLB Ready")
+                            tokens_out.extend(all_node_toks)
+                            ids_out.extend(desc_ids)
+                        return rows_out, tokens_out, ids_out
+
+                    for grp in families:
+                        pinfo = grp["primary_info"]
+                        pid = grp["primary_id"]
+                        is_multi_persona = bool(grp.get("is_multi_persona"))
+                        child_rows, child_search_tokens, _ = _build_char_tree_rows(
+                            grp.get("tree_children") or [],
+                            grp["family_display"],
+                            prefer_tree_label=is_multi_persona,
+                        )
+                        p_blks = [b for b in [oz_chars[pid].get("prefab_blk", ""), *(oz_chars[pid].get("mesh_blks") or [])] if b]
+                        child_search_tokens.append(grp["family_display"].lower())
+                        for mid in grp["member_ids"]:
+                            full_nm = catalog.char_full_name(mid)
+                            if full_nm:
+                                child_search_tokens.append(full_nm.lower())
                         sig_w = catalog.get_agent_signature_wengine(pid)
                         if sig_w:
                             child_search_tokens.extend([sig_w[0].lower(), sig_w[1].lower()])
-                        child_search_tokens.append(grp["family_display"].lower())
-                        p_stem = pinfo.get("base") or ""
-                        if p_stem in catalog.CHAR_FULL_NAMES:
-                            child_search_tokens.append(catalog.CHAR_FULL_NAMES[p_stem].lower())
-                        p_blks = [b for b in [oz_chars[pid].get("prefab_blk", ""), *(oz_chars[pid].get("mesh_blks") or [])] if b]
-                        items.append({
-                            "cat": "characters",
-                            "name": p_name,
-                            "status": " • ".join(stat_parts),
-                            "id": pid,
-                            "blocks": p_blks,
-                            "kind_key": pinfo["kind"],
-                            "role": grp["role"],
-                            "primary_info": pinfo,
-                            "info": pinfo,
-                            "issues": grp["issues"],
-                            "children": child_rows,
-                            "family_member_ids": grp["member_ids"],
-                            "search_extra": " ".join(child_search_tokens),
-                        })
+
+                        if is_multi_persona:
+                            stat_parts = [f"{len(child_rows)} personas"]
+                            if grp["skin_count"]:
+                                stat_parts.append(f"{grp['skin_count']} skin{'s' if grp['skin_count'] > 1 else ''}")
+                            if grp["attachment_count"]:
+                                stat_parts.append(f"{grp['attachment_count']} wpn/part")
+                            items.append({
+                                "cat": "characters",
+                                "name": grp.get("group_label") or grp["family_display"],
+                                "status": " • ".join(stat_parts),
+                                "id": pid,
+                                "blocks": p_blks,
+                                "is_folder": True,
+                                "is_group_container": True,
+                                "kind_key": pinfo["kind"],
+                                "role": grp["role"],
+                                "primary_info": pinfo,
+                                "info": pinfo,
+                                "group_meta": grp,
+                                "issues": grp["issues"],
+                                "children": child_rows,
+                                "family_member_ids": grp["member_ids"],
+                                "search_extra": " ".join(child_search_tokens),
+                            })
+                        else:
+                            p_name = self.char_names.get(pid) or grp["display"]
+                            has_glb = catalog.find_exported_glb(pid, glb_roots) is not None
+                            stat_parts = [catalog.CHAR_KIND_LABELS.get(pinfo["kind"], pinfo["kind"])]
+                            if grp["skin_count"]:
+                                stat_parts.append(f"{grp['skin_count']} skin{'s' if grp['skin_count'] > 1 else ''}")
+                            if grp["alt_count"]:
+                                stat_parts.append(f"{grp['alt_count']} alt")
+                            if grp["companion_count"]:
+                                stat_parts.append(f"{grp['companion_count']} comp")
+                            if grp["attachment_count"]:
+                                stat_parts.append(f"{grp['attachment_count']} wpn/part")
+                            if pinfo["anim_count"]:
+                                stat_parts.append(f"{pinfo['anim_count']} anims")
+                            if has_glb:
+                                stat_parts.append("GLB Ready")
+                            items.append({
+                                "cat": "characters",
+                                "name": p_name,
+                                "status": " • ".join(stat_parts),
+                                "id": pid,
+                                "blocks": p_blks,
+                                "kind_key": pinfo["kind"],
+                                "role": grp["role"],
+                                "primary_info": pinfo,
+                                "info": pinfo,
+                                "issues": grp["issues"],
+                                "children": child_rows,
+                                "family_member_ids": grp["member_ids"],
+                                "search_extra": " ".join(child_search_tokens),
+                            })
                 else:
                     for cid in sorted(self.char_blocks):
                         has_glb = catalog.find_exported_glb(cid, glb_roots) is not None
@@ -3370,6 +3659,16 @@ def launch_gui(root_path: Path):
                     return True
                 return include_extra and (q in row_d.get("search_extra", ""))
 
+            def _row_tree_matches_q(row_d: dict) -> bool:
+                if _row_matches_q(row_d, include_extra=True):
+                    return True
+                return any(_row_tree_matches_q(c) for c in row_d.get("children", ()))
+
+            def _has_kind_recursive(row_d: dict, match_fn) -> bool:
+                if match_fn(row_d):
+                    return True
+                return any(_has_kind_recursive(c, match_fn) for c in row_d.get("children", ()))
+
             def _kind_ok(r: dict) -> bool:
                 if kf in (None, "all"):
                     return True
@@ -3386,11 +3685,9 @@ def launch_gui(root_path: Path):
                 if kf == "multi":
                     return bool(r.get("children"))
                 if kf == "companions":
-                    return any((c.get("info") or {}).get("kind") in ("companion", "attachment") for c in r.get("children", ()))
+                    return _has_kind_recursive(r, lambda n: (n.get("info") or {}).get("kind") in ("companion", "attachment"))
                 if kf == "limited_model":
-                    return r.get("kind_key") in ("limited", "model") or any(
-                        (c.get("info") or {}).get("kind") in ("limited", "model") for c in r.get("children", ())
-                    )
+                    return _has_kind_recursive(r, lambda n: (n.get("info") or n).get("kind_key", (n.get("info") or {}).get("kind")) in ("limited", "model"))
                 if kf == "issues":
                     return bool(r.get("issues"))
                 if kf == "valid":
@@ -3412,24 +3709,30 @@ def launch_gui(root_path: Path):
                 if not ch_list:
                     return [], False
                 if kf == "companions":
-                    ch_list = [c for c in ch_list if (c.get("info") or {}).get("kind") in ("companion", "attachment")]
+                    ch_list = [
+                        c for c in ch_list
+                        if _has_kind_recursive(c, lambda n: (n.get("info") or {}).get("kind") in ("companion", "attachment"))
+                    ]
                 elif kf == "issues":
-                    ch_list = [c for c in ch_list if c.get("issues")]
+                    ch_list = [c for c in ch_list if c.get("issues") or any(sc.get("issues") for sc in c.get("children", ()))]
                 elif kf == "limited_model":
-                    ch_list = [c for c in ch_list if (c.get("info") or {}).get("kind") in ("limited", "model")]
+                    ch_list = [
+                        c for c in ch_list
+                        if _has_kind_recursive(c, lambda n: (n.get("info") or {}).get("kind") in ("limited", "model"))
+                    ]
                 elif kf == "curated2d":
                     ch_list = [c for c in ch_list if c.get("kind_key") in ("sprite_pack", "spine", "tex_clean")]
                 elif kf == "tex_all":
                     ch_list = [c for c in ch_list if c.get("kind_key") in ("tex_clean", "tex_noise")]
-                elif parent_r.get("is_folder") and kf not in (None, "all", "gear", "curated2d", "tex_all"):
+                elif parent_r.get("is_folder") and not parent_r.get("is_group_container") and kf not in (None, "all", "gear", "curated2d", "tex_all"):
                     ch_list = [c for c in ch_list if c.get("kind_key") == kf]
-                auto_expand = bool(parent_r.get("is_folder")) and (
+                auto_expand = (bool(parent_r.get("is_folder")) and not parent_r.get("is_group_container")) and (
                     len(ch_list) <= 45
                     or kf in ("sprite_pack", "wengine", "accessory", "item", "device", "destruction")
                 )
                 if not q:
                     return ch_list, auto_expand
-                matched = [c for c in ch_list if _row_matches_q(c, include_extra=True)]
+                matched = [c for c in ch_list if _row_tree_matches_q(c)]
                 if matched:
                     return matched, True
                 if _row_matches_q(parent_r, include_extra=False):
@@ -3440,10 +3743,11 @@ def launch_gui(root_path: Path):
             self.basic_tree.clear()
             fetch_budget = 110
             first_item: QTreeWidgetItem | None = None
+            to_expand: list[QTreeWidgetItem] = []
 
             def _apply_node_icon(node: QTreeWidgetItem, row_d: dict):
                 nonlocal fetch_budget
-                if row_d.get("is_folder") or row_d.get("cat") not in ("characters", "weapons"):
+                if (row_d.get("is_folder") and not row_d.get("is_group_container")) or row_d.get("cat") not in ("characters", "weapons"):
                     return
                 vis = self._resolve_item_visual(row_d)
                 pix, url = self._pixmap_for_visual(vis, row_d.get("name", "?"), 26)
@@ -3454,27 +3758,28 @@ def launch_gui(root_path: Path):
                         fetch_budget -= 1
                         self.portrait_store.fetch_image_async(url, on_ready=self.portrait_sigs.image_ready.emit)
 
+            def _build_tree_node(row_d: dict) -> QTreeWidgetItem:
+                node = QTreeWidgetItem([row_d["name"], row_d["status"], row_d["id"]])
+                node.setData(0, Qt.UserRole, row_d)
+                _apply_node_icon(node, row_d)
+                vis_children, expand_node = _visible_children(row_d)
+                for c in vis_children:
+                    node.addChild(_build_tree_node(c))
+                if expand_node and vis_children:
+                    to_expand.append(node)
+                return node
+
             for r in self.basic_all_items:
                 if not _kind_ok(r):
                     continue
-                if q and not _row_matches_q(r, include_extra=True) and not any(
-                    _row_matches_q(c, include_extra=True) for c in r.get("children", ())
-                ):
+                if q and not _row_tree_matches_q(r):
                     continue
-                top = QTreeWidgetItem([r["name"], r["status"], r["id"]])
-                top.setData(0, Qt.UserRole, r)
-                _apply_node_icon(top, r)
-                vis_children, expand_node = _visible_children(r)
-                for c in vis_children:
-                    ch_it = QTreeWidgetItem([c["name"], c["status"], c["id"]])
-                    ch_it.setData(0, Qt.UserRole, c)
-                    _apply_node_icon(ch_it, c)
-                    top.addChild(ch_it)
+                top = _build_tree_node(r)
                 self.basic_tree.addTopLevelItem(top)
-                if expand_node and vis_children:
-                    top.setExpanded(True)
                 if first_item is None:
                     first_item = top
+            for exp_node in to_expand:
+                exp_node.setExpanded(True)
             if first_item is not None:
                 self.basic_tree.setCurrentItem(first_item)
             self._on_basic_item_selected()
@@ -3528,6 +3833,7 @@ def launch_gui(root_path: Path):
 
             cat = r["cat"]
             is_folder = bool(r.get("is_folder"))
+            is_group_ctr = bool(r.get("is_group_container"))
             can_inspect = (not is_folder) and (
                 bool(r.get("blocks")) or bool(r.get("path")) or bool(r.get("pck_paths")) or cat == "fonts"
             )
@@ -3537,7 +3843,7 @@ def launch_gui(root_path: Path):
             self.btn_basic_export2.setVisible((not is_folder) and cat in ("characters", "bangboo", "monsters", "npcs"))
             mem_ids = r.get("family_member_ids") or []
             self.btn_basic_export_group.setVisible(cat == "characters" and len(mem_ids) > 1)
-            self.chk_basic_shaders.setVisible(cat in ("characters", "bangboo", "monsters", "npcs", "weapons", "maps"))
+            self.chk_basic_shaders.setVisible(cat in ("characters", "bangboo", "monsters", "npcs", "weapons", "maps") and (not is_folder or is_group_ctr))
             self.chk_basic_bnk.setVisible(cat == "audio")
 
             vis = self._resolve_item_visual(r)
@@ -3554,7 +3860,9 @@ def launch_gui(root_path: Path):
             self.basic_avatar_lbl.setPixmap(av_pix)
 
             self.basic_title.setText(r["name"])
-            self.basic_subtitle.setText(f"{cat.upper()}  •  {r['id']}")
+            self.basic_subtitle.setText(
+                f"CHARACTER FAMILY  •  {len(mem_ids)} models" if is_group_ctr else f"{cat.upper()}  •  {r['id']}"
+            )
 
             info = r.get("info")
             badges: list[tuple[str, str, str]] = []
@@ -3567,7 +3875,9 @@ def launch_gui(root_path: Path):
             if vis.get("specialty"):
                 badges.append((vis["specialty"], "#1b2232", "#cbd5e1"))
             if cat == "characters" and info and len(badges) < 3:
-                badges.append((catalog.CHAR_KIND_LABELS.get(info["kind"], info["kind"]), "#182030", "#e2e8f0"))
+                k_lbl = catalog.CHAR_KIND_LABELS.get(info["kind"], info["kind"])
+                if k_lbl.lower() not in {b[0].lower() for b in badges}:
+                    badges.append((k_lbl, "#182030", "#e2e8f0"))
             elif cat == "maps" and info:
                 badges.append((catalog.MAP_CATEGORY_LABELS.get(info["category"], info["category"]), "#132334", "#7dd3fc"))
             elif cat in ("bangboo", "monsters", "npcs", "weapons") and info and not vis.get("specialty"):
@@ -3604,7 +3914,21 @@ def launch_gui(root_path: Path):
             extra_rows: list[tuple[str, str]] = []
             sig_w = None
 
-            if info and cat == "characters":
+            if info and cat == "characters" and is_group_ctr:
+                gmeta = r.get("group_meta") or {}
+                sig_w = catalog.get_agent_signature_wengine(r["id"])
+                personas_n = len(r.get("children") or [])
+                stats = [
+                    ("Personas", f"{personas_n} selectable"),
+                    ("Skins / Outfits", f"{int(gmeta.get('skin_count', 0))} casual skins"),
+                    ("Weapons / Parts", f"{int(gmeta.get('attachment_count', 0))} parts"),
+                    ("Signature W-Engine", sig_w[1] if sig_w else f"{len(mem_ids)} total models"),
+                ]
+                extra_rows.append(("Family Group", f"{info.get('family_display', r['name'])} ({len(mem_ids)} member(s))"))
+                extra_rows.append(("Note", "Expand this group to export a persona or casual skin individually, or use Export Entire Family."))
+                if sig_w:
+                    extra_rows.append(("Signature W-Engine", f"{sig_w[1]} ({sig_w[0]})"))
+            elif info and cat == "characters":
                 sig_w = catalog.get_agent_signature_wengine(r["id"]) if not is_folder else None
                 anim_src = f" (from {info['anim_inherited_from']})" if info.get("anim_inherited_from") else ""
                 stats = [
@@ -3849,6 +4173,7 @@ def launch_gui(root_path: Path):
         def _run_basic_export(self, title: str, fn) -> int:
             self._release_viewer_before_heavy_task("starting export")
             reset_export_cancel()
+            error_reporting.record_breadcrumb(f"Start export: {title}")
             running = [True]
             done_rc = [1]
 
@@ -3904,6 +4229,15 @@ def launch_gui(root_path: Path):
                 btn_cancel.setEnabled(False)
                 btn_close.setEnabled(True)
                 log.appendPlainText(f"\n[ERROR] {err}")
+                if "cancelled" not in str(err).lower():
+                    rep = error_reporting.capture_error_report(
+                        title=f"Export failed: {title}",
+                        message=err,
+                        context="export",
+                        details=err,
+                    )
+                    if not rep.get("deduplicated") and cfg.is_auto_error_reporting_enabled():
+                        self._present_error_report(rep, parent=dlg)
 
             btn_cancel.clicked.connect(_req_cancel)
             btn_close.clicked.connect(dlg.accept)
@@ -4255,6 +4589,32 @@ def launch_gui(root_path: Path):
             lay.addWidget(btn_close, alignment=Qt.AlignRight)
             dlg.exec()
 
+        def _toggle_auto_error_reporting(self, checked: bool):
+            cfg.set_auto_error_reporting(checked)
+            error_reporting.record_breadcrumb(f"Auto error reporting -> {'on' if checked else 'off'}")
+
+        def _present_error_report(self, report: dict, parent=None):
+            if self._closing_app or self._err_dialog_open:
+                return
+            if os.environ.get("QT_QPA_PLATFORM", "").lower() == "offscreen" and not getattr(self, "_allow_offscreen_err_dlg", False):
+                return
+            self._err_dialog_open = True
+            try:
+                ErrorReportDialog(report, parent or self).exec()
+            finally:
+                self._err_dialog_open = False
+                if hasattr(self, "act_auto_error_report"):
+                    self.act_auto_error_report.blockSignals(True)
+                    self.act_auto_error_report.setChecked(cfg.is_auto_error_reporting_enabled())
+                    self.act_auto_error_report.blockSignals(False)
+
+        def show_crash_reports_dialog(self):
+            CrashReportsDialog(self).exec()
+            if hasattr(self, "act_auto_error_report"):
+                self.act_auto_error_report.blockSignals(True)
+                self.act_auto_error_report.setChecked(cfg.is_auto_error_reporting_enabled())
+                self.act_auto_error_report.blockSignals(False)
+
         def show_about_dialog(self):
             v = cfg.collect_game_version(self.game_root)
             QMessageBox.about(
@@ -4341,6 +4701,8 @@ def launch_gui(root_path: Path):
 
         def _reload_indexes(self):
             invalidate_index_cache()
+            if hasattr(self, "portrait_store"):
+                self.portrait_store.set_game_root(self.game_root)
             self.stage_blocks = self._load_stage_blocks()
             self.curated_maps = load_curated_map_index()
             self.char_blocks = self._load_char_blocks()
@@ -4353,6 +4715,7 @@ def launch_gui(root_path: Path):
             self._refresh_version_badge()
 
         def rebuild_asset_map(self):
+            error_reporting.record_breadcrumb("Open Asset Map maintenance")
             self._release_viewer_before_heavy_task("rebuilding asset map")
             box = QMessageBox(self)
             box.setWindowTitle("Asset Map & Index Maintenance")
@@ -4440,6 +4803,7 @@ def launch_gui(root_path: Path):
             if dlg.exec() == QDialog.Accepted:
                 self.game_root = dlg.selected_root
                 self.files_root = cfg.resolve_files_root(self.game_root)
+                error_reporting.record_breadcrumb(f"Selected workspace root ({cfg.detect_build_platform(self.game_root, self.files_root)})")
                 has_blks = any(self.files_root.rglob("*.blk")) if self.files_root.exists() else False
                 if not has_asset_map(self.game_root) and has_blks:
                     AssetMapDialog(self.game_root, self).exec()
@@ -4826,6 +5190,7 @@ def launch_gui(root_path: Path):
             dlg.exec()
 
         def closeEvent(self, event):
+            self._closing_app = True
             cancel_active_exports()
             for w in list(self.workers):
                 _retire_thread(w, wait_ms=2500)
@@ -4836,7 +5201,16 @@ def launch_gui(root_path: Path):
         def _on_worker_error(self, msg: str):
             self.progress.setVisible(False)
             self.status.showMessage("Error")
-            QMessageBox.warning(self, "BlkExplorer Error", msg)
+            rep = error_reporting.capture_error_report(
+                title="Background worker failed",
+                message=msg,
+                context="worker",
+                details=msg,
+            )
+            if cfg.is_auto_error_reporting_enabled() and not rep.get("deduplicated") and os.environ.get("QT_QPA_PLATFORM", "").lower() != "offscreen":
+                self._present_error_report(rep)
+            else:
+                QMessageBox.warning(self, "BlkExplorer Error", msg)
 
     cfg.ensure_stdio_handles()
     cfg.configure_gpu_env()
@@ -4851,8 +5225,35 @@ def launch_gui(root_path: Path):
     fmt.setSamples(0 if safe_gl else 4)
     fmt.setSwapInterval(1)
     QSurfaceFormat.setDefaultFormat(fmt)
+    if cfg.is_windows():
+        try:
+            import ctypes
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("OpenZenless.App")
+        except Exception:
+            pass
     app = QApplication(sys.argv)
+    app.setApplicationName("OpenZenless")
+    app.setDesktopFileName("OpenZenless")
+    if cfg.LOGO_ICON.is_file():
+        app.setWindowIcon(QIcon(str(cfg.LOGO_ICON)))
     app.setStyleSheet(DARK_QSS)
+
+    active_win: list[BlkExplorerWindow | None] = [None]
+    app_closing = [False]
+    err_sigs = _ErrorReportSignals(app)
+
+    def _dispatch_error_report(rep: dict):
+        if app_closing[0]:
+            return
+        w_ref = active_win[0]
+        if w_ref is not None:
+            w_ref._present_error_report(rep)
+        elif os.environ.get("QT_QPA_PLATFORM", "").lower() != "offscreen":
+            ErrorReportDialog(rep).exec()
+
+    err_sigs.report_ready.connect(_dispatch_error_report, Qt.QueuedConnection)
+    error_reporting.install_global_error_hooks(on_report=err_sigs.report_ready.emit, include_qt=True)
+
     should_index = True
     if not cfg.has_saved_game_root() or not cfg.is_valid_game_root(root_path):
         dlg = GameRootDialog(root_path)
@@ -4866,10 +5267,13 @@ def launch_gui(root_path: Path):
         if has_containers:
             AssetMapDialog(root_path).exec()
     win = BlkExplorerWindow(root_path)
+    active_win[0] = win
     win.show()
     win.raise_()
     win.activateWindow()
     rc = app.exec()
+    app_closing[0] = True
+    win._closing_app = True
     for th in list(_detached_threads):
         if th.isRunning():
             th.wait(5000)

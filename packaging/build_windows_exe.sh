@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-VERSION="${1:-0.5.0-v1PR}"
+VERSION="${1:-1.0.0}"
 OUT_DIR="$ROOT_DIR/dist"
 BUILD_DIR="$ROOT_DIR/build/win64"
 
@@ -21,7 +21,7 @@ rm -rf "$BUILD_DIR"
 mkdir -p "$BUILD_DIR/payload" "$OUT_DIR"
 
 # Generate Windows .ico from PNG logo + version resource
-python3 - "$ROOT_DIR/assets/OpenZenless_WhiteText.png" "$BUILD_DIR/openzenless.ico" "$BUILD_DIR/openzenless.rc" "$VERSION" <<'PY'
+python3 - "$ROOT_DIR/assets/OpenZenless_AppLogo.png" "$BUILD_DIR/openzenless.ico" "$BUILD_DIR/openzenless.rc" "$VERSION" <<'PY'
 import re, struct, sys
 from pathlib import Path
 
@@ -34,6 +34,15 @@ try:
     from PIL import Image
     import io
     im = Image.open(png_path).convert("RGBA")
+    bbox = im.getbbox()
+    if bbox:
+        im = im.crop(bbox)
+    side = max(im.size)
+    pad = max(1, int(round(side * 0.06)))
+    canvas_side = side + 2 * pad
+    sq = Image.new("RGBA", (canvas_side, canvas_side), (0, 0, 0, 0))
+    sq.paste(im, ((canvas_side - im.width) // 2, (canvas_side - im.height) // 2), im)
+    im = sq
     sizes = [256, 128, 64, 48, 32, 16]
     frames = []
     for sz in sizes:

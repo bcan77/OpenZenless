@@ -1,11 +1,13 @@
 """Unit tests for HoYoverse Sophon protobuf helpers, path safety, and ADB parsing."""
 from __future__ import annotations
 
+import json
 import tempfile
 import unittest
 from pathlib import Path
 
 from openzenless import adb_import, cdn_downloader
+from openzenless import config as cfg
 
 
 def _varint(val: int) -> bytes:
@@ -82,6 +84,61 @@ class TestCdnAndAdb(unittest.TestCase):
         self.assertEqual(parsed[0]["model"], "SM_S908B")
         self.assertEqual(parsed[1]["state"], "offline")
         self.assertEqual(parsed[2]["state"], "no_permissions")
+
+    def test_is_cdn_workspace_root_distinguishes_full_installs(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+
+            # 1) Initialized On-Demand workspace stays True even when >=200 .blk files accumulate.
+            ondemand = base / "ondemand"
+            cdn_downloader.init_cdn_workspace(ondemand)
+            od_blocks = ondemand / "ZenlessZoneZero_Data" / "StreamingAssets" / "Blocks"
+            for i in range(205):
+                (od_blocks / f"{1000 + i}.blk").write_bytes(b"")
+            self.assertTrue(cfg.is_cdn_workspace_root(ondemand))
+
+            # 2) Legacy CDN workspace state without "mode" and <200 blocks remains True.
+            legacy = base / "legacy"
+            leg_blocks = legacy / "ZenlessZoneZero_Data" / "StreamingAssets" / "Blocks"
+            leg_blocks.mkdir(parents=True)
+            (legacy / ".openzenless_cdn_state.json").write_text(
+                json.dumps({"version": "3.4.0", "files": {}}),
+                encoding="utf-8",
+            )
+            for i in range(2):
+                (leg_blocks / f"{2000 + i}.blk").write_bytes(b"")
+            self.assertTrue(cfg.is_cdn_workspace_root(legacy))
+
+            # 3) Full Android install with targeted-pull CDN state must remain a local install.
+            android = base / "android"
+            (android / "files" / "Blocks").mkdir(parents=True)
+            (android / "files" / "res_version_persist").write_text("{}", encoding="utf-8")
+            (android / ".openzenless_cdn_state.json").write_text(
+                json.dumps({"version": "3.4.0", "mode": "on_demand", "files": {}}),
+                encoding="utf-8",
+            )
+            self.assertFalse(cfg.is_cdn_workspace_root(android))
+
+            # 4) Full PC install (ZenlessZoneZero.exe or >=200 blocks without on_demand mode) is False.
+            pc_exe = base / "pc_exe"
+            (pc_exe / "ZenlessZoneZero_Data" / "StreamingAssets" / "Blocks").mkdir(parents=True)
+            (pc_exe / "ZenlessZoneZero.exe").write_bytes(b"")
+            (pc_exe / ".openzenless_cdn_state.json").write_text(
+                json.dumps({"version": "3.4.0", "files": {}}),
+                encoding="utf-8",
+            )
+            self.assertFalse(cfg.is_cdn_workspace_root(pc_exe))
+
+            pc_many = base / "pc_many"
+            pm_blocks = pc_many / "ZenlessZoneZero_Data" / "StreamingAssets" / "Blocks"
+            pm_blocks.mkdir(parents=True)
+            for i in range(205):
+                (pm_blocks / f"{3000 + i}.blk").write_bytes(b"")
+            (pc_many / ".openzenless_cdn_state.json").write_text(
+                json.dumps({"version": "3.4.0", "files": {}}),
+                encoding="utf-8",
+            )
+            self.assertFalse(cfg.is_cdn_workspace_root(pc_many))
 
 
 if __name__ == "__main__":

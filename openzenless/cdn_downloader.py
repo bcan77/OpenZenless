@@ -525,13 +525,24 @@ def download_pc_build(
 
     state_path = dest_root / _STATE_FILENAME
     state_files: dict[str, dict] = {}
+    state_mode = ""
     if state_path.is_file():
         try:
             loaded = json.loads(state_path.read_text(encoding="utf-8"))
-            if isinstance(loaded, dict) and isinstance(loaded.get("files"), dict):
-                state_files = loaded["files"]
+            if isinstance(loaded, dict):
+                if isinstance(loaded.get("files"), dict):
+                    state_files = loaded["files"]
+                if isinstance(loaded.get("mode"), str):
+                    state_mode = loaded["mode"]
         except Exception:
             state_files = {}
+            state_mode = ""
+
+    def _state_payload(indent: int | None = None) -> str:
+        doc: dict = {"version": version, "files": state_files}
+        if state_mode:
+            doc["mode"] = state_mode
+        return json.dumps(doc, indent=indent)
 
     pending: list[tuple[dict, SophonAsset, Path, str]] = []
     total_files = len(selected_jobs)
@@ -578,7 +589,7 @@ def download_pc_build(
 
     if not pending:
         state_tmp = state_path.with_name(state_path.name + ".tmp")
-        state_tmp.write_text(json.dumps({"version": version, "files": state_files}, indent=2), encoding="utf-8")
+        state_tmp.write_text(_state_payload(indent=2), encoding="utf-8")
         state_tmp.replace(state_path)
         if progress_cb:
             progress_cb(100, f"v{version} • All {total_files} files verified ({_fmt_bytes(total_bytes)})")
@@ -592,7 +603,7 @@ def download_pc_build(
     session_bytes = 0
 
     def _save_state():
-        payload = json.dumps({"version": version, "files": state_files})
+        payload = _state_payload()
         tmp = state_path.with_name(state_path.name + ".tmp")
         for attempt in range(3):
             try:

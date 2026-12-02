@@ -3915,6 +3915,71 @@ def _patch_animestudio_cli(studio_dir: Path, log_cb=None) -> bool:
             "                var m_AssetArraySize = reader.ReadInt32();",
         ),
         (
+            "            var m_BundleArraySize = reader.ReadInt32();\n"
+            "            m_BundleArray = new List<IndexBundleRef>(m_BundleArraySize);\n"
+            "            for (int i = 0; i < m_BundleArraySize; i++)\n"
+            "                m_BundleArray.Add(new IndexBundleRef(reader));",
+            "                var m_BundleArraySize = reader.ReadInt32();\n"
+            "                long bundlesStart = reader.Position;\n"
+            "                long objEnd = reader.byteStart + (long)reader.byteSize;\n"
+            "                int detectedStride = 36;\n"
+            "                int bestScore = -1;\n"
+            "                foreach (int candStride in new int[] { 36, 44 })\n"
+            "                {\n"
+            "                    long pBlocks = bundlesStart + (long)m_BundleArraySize * candStride;\n"
+            "                    if (pBlocks < bundlesStart || pBlocks + 4 > objEnd)\n"
+            "                        continue;\n"
+            "                    reader.Position = pBlocks;\n"
+            "                    int nb = reader.ReadInt32();\n"
+            "                    if (nb < 0)\n"
+            "                        continue;\n"
+            "                    long pChildren = pBlocks + 4 + (long)nb * 9;\n"
+            "                    long mod = pChildren % 4;\n"
+            "                    if (mod != 0)\n"
+            "                        pChildren += 4 - mod;\n"
+            "                    if (pChildren + 4 > objEnd)\n"
+            "                        continue;\n"
+            "                    reader.Position = pChildren;\n"
+            "                    int nc = reader.ReadInt32();\n"
+            "                    if (nc < 0)\n"
+            "                        continue;\n"
+            "                    long end = pChildren + 4 + (long)nc * 4;\n"
+            "                    if (end > objEnd)\n"
+            "                        continue;\n"
+            "                    bool rowsOk = true;\n"
+            "                    int nSample = Math.Min(m_BundleArraySize, 16);\n"
+            "                    for (int si = 0; si < nSample; si++)\n"
+            "                    {\n"
+            "                        long rowOff = bundlesStart + (long)si * candStride;\n"
+            "                        reader.Position = rowOff;\n"
+            "                        uint bi = reader.ReadUInt32();\n"
+            "                        reader.Position = rowOff + 24;\n"
+            "                        uint cs = reader.ReadUInt32();\n"
+            "                        uint ce = reader.ReadUInt32();\n"
+            "                        if (cs > ce || ce > (uint)nc || (nb > 0 && bi > (uint)nb))\n"
+            "                        {\n"
+            "                            rowsOk = false;\n"
+            "                            break;\n"
+            "                        }\n"
+            "                    }\n"
+            "                    if (!rowsOk)\n"
+            "                        continue;\n"
+            "                    int score = (end == objEnd) ? 2 : 1;\n"
+            "                    if (score > bestScore)\n"
+            "                    {\n"
+            "                        bestScore = score;\n"
+            "                        detectedStride = candStride;\n"
+            "                        if (score == 2)\n"
+            "                            break;\n"
+            "                    }\n"
+            "                }\n"
+            "                reader.Position = bundlesStart;\n"
+            "                bool extraU32s = (detectedStride == 44);\n"
+            "                m_BundleArray = new List<IndexBundleRef>(m_BundleArraySize);\n"
+            "                for (int i = 0; i < m_BundleArraySize; i++)\n"
+            "                    m_BundleArray.Add(new IndexBundleRef(reader, extraU32s));",
+        ),
+        (
             "            for (int i = 0; i < m_ChildrenIndexArraySize; i++)\n"
             "                m_ChildrenIndexArray.Add(reader.ReadUInt32());\n"
             "        }",
@@ -3925,13 +3990,20 @@ def _patch_animestudio_cli(studio_dir: Path, log_cb=None) -> bool:
             "        }",
         ),
         (
+            "            public IndexBundleRef(ObjectReader reader)\n",
+            "            public IndexBundleRef(ObjectReader reader, bool extraU32s = false)\n",
+        ),
+        (
             "                childrenStartIndex = reader.ReadUInt32();\n"
             "                childrenEndIndex = reader.ReadUInt32();\n"
             "                fileSize = reader.ReadUInt32();",
             "                childrenStartIndex = reader.ReadUInt32();\n"
             "                childrenEndIndex = reader.ReadUInt32();\n"
-            "                reader.ReadUInt32();\n"
-            "                reader.ReadUInt32();\n"
+            "                if (extraU32s)\n"
+            "                {\n"
+            "                    reader.ReadUInt32();\n"
+            "                    reader.ReadUInt32();\n"
+            "                }\n"
             "                fileSize = reader.ReadUInt32();",
         ),
     ])

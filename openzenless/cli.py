@@ -7,7 +7,7 @@ import os
 import sys
 from pathlib import Path
 
-from . import __version__, config as cfg
+from . import __version__, config as cfg, error_reporting
 cfg.configure_gpu_env()
 from .adb_import import (
     detect_remote_files_dir,
@@ -174,6 +174,15 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
+def _cli_print_report(report: dict) -> None:
+    md_path = report.get("md_path") or ""
+    gh_url = report.get("github_url") or ""
+    if md_path:
+        print(f"\n[OpenZenless] Crash report saved to: {md_path}", file=sys.stderr)
+    if gh_url:
+        print(f"[OpenZenless] Report this issue on GitHub:\n{gh_url}", file=sys.stderr)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -183,6 +192,8 @@ def main(argv: list[str] | None = None) -> int:
         from .gui import launch_gui
         launch_gui(getattr(args, "root", cfg.GAME_ROOT))
         return 0
+
+    error_reporting.install_global_error_hooks(on_report=_cli_print_report)
 
     if cmd == "version":
         v = cfg.collect_game_version(args.root)

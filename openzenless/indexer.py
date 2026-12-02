@@ -1306,6 +1306,67 @@ def _compute_transitive_dep_blks(
     return sorted({cab_to_blk[c] for c in visited if c in cab_to_blk})
 
 
+_NAP_BUNDLE_FORMATS: tuple[tuple[int, str], ...] = (
+    (36, "<IQQIIII"),    # ZZZ 3.4+: compact 36-byte bundle record
+    (44, "<IQQIIIIII"),  # ZZZ <=3.3: legacy 44-byte bundle record
+)
+
+
+def _detect_nap_bundle_layout(mv: memoryview, bundles_start: int, n_bundles: int) -> tuple[int, str, int, int, int, int]:
+    """Detect bundle record stride (`36` for ZZZ 3.4+, `44` for <=3.3) and return `(stride, fmt, n_blocks, blocks_start, n_children, children_start)`."""
+    if n_bundles < 0:
+        raise ValueError(f"Negative bundle count in Res.dat: {n_bundles}")
+    mv_len = len(mv)
+    best: tuple[int, tuple[int, str, int, int, int, int]] | None = None
+    sample_indices = list(range(min(n_bundles, 16)))
+    if n_bundles > 16:
+        sample_indices.append(n_bundles - 1)
+
+    for stride, fmt in _NAP_BUNDLE_FORMATS:
+        p_blocks = bundles_start + n_bundles * stride
+        if p_blocks + 4 > mv_len:
+            continue
+        nb, = struct.unpack_from("<i", mv, p_blocks)
+        if nb < 0:
+            continue
+        blocks_start = p_blocks + 4
+        p_children = blocks_start + nb * 9
+        if p_children % 4:
+            p_children += 4 - (p_children % 4)
+        if p_children + 4 > mv_len:
+            continue
+        nc, = struct.unpack_from("<i", mv, p_children)
+        if nc < 0:
+            continue
+        children_start = p_children + 4
+        end = children_start + nc * 4
+        if end > mv_len:
+            continue
+
+        # Validate sampled bundle records so accidental integer alignments don't misclassify stride.
+        rows_ok = True
+        for idx in sample_indices:
+            bi, _bh, _h, _off, cs, ce, *_ = struct.unpack_from(fmt, mv, bundles_start + idx * stride)
+            if cs > ce or ce > nc or (nb > 0 and bi > nb):
+                rows_ok = False
+                break
+        if not rows_ok:
+            continue
+
+        score = 2 if end == mv_len else 1
+        cand = (stride, fmt, nb, blocks_start, nc, children_start)
+        if best is None or score > best[0]:
+            best = (score, cand)
+            if score == 2:
+                break
+
+    if best is None:
+        raise struct.error(
+            f"Unsupported NapAssetBundleIndexAsset bundle layout (n_bundles={n_bundles}, size={mv_len})"
+        )
+    return best[1]
+
+
 def parse_nap_res_dat(raw: bytes) -> dict:
     """Parse raw `NapAssetBundleIndexAsset` (`Res.dat`) bytes into fast lookup tables and `.blk` resolver."""
     mv = memoryview(raw)
@@ -1322,18 +1383,9 @@ def parse_nap_res_dat(raw: bytes) -> dict:
     n_bundles, = struct.unpack_from("<i", mv, pos)
     pos += 4
     bundles_start = pos
-    pos += n_bundles * 44
-
-    n_blocks, = struct.unpack_from("<i", mv, pos)
-    pos += 4
-    blocks_start = pos
-    pos += n_blocks * 9
-    if pos % 4:
-        pos += 4 - (pos % 4)
-
-    n_children, = struct.unpack_from("<i", mv, pos)
-    pos += 4
-    children_start = pos
+    bundle_stride, bundle_fmt, n_blocks, blocks_start, n_children, children_start = (
+        _detect_nap_bundle_layout(mv, bundles_start, n_bundles)
+    )
 
     blocks = [
         f"{bh}.blk"
@@ -1344,8 +1396,8 @@ def parse_nap_res_dat(raw: bytes) -> dict:
     bhname_to_bundle: dict[int, int] = {}
     blk_off_to_bundle: dict[tuple[str, int], tuple[int, int]] = {}
     blk_to_bhnames: dict[str, list[int]] = {}
-    for b_idx, (bi, bhname, _bhash, off, cs, ce, _u1, _u2, _fsz) in enumerate(
-        struct.iter_unpack("<IQQIIIIII", mv[bundles_start : bundles_start + n_bundles * 44])
+    for b_idx, (bi, bhname, _bhash, off, cs, ce, *_) in enumerate(
+        struct.iter_unpack(bundle_fmt, mv[bundles_start : bundles_start + n_bundles * bundle_stride])
     ):
         bundle_meta.append((bi, cs, ce))
         bhname_to_bundle[bhname] = b_idx
@@ -1409,6 +1461,7 @@ def parse_nap_res_dat(raw: bytes) -> dict:
         return sorted(out_blks)
 
     return {
+        "bundle_stride": bundle_stride,
         "n_assets": n_assets,
         "n_bundles": n_bundles,
         "n_blocks": n_blocks,
@@ -3588,7 +3641,7 @@ def sync_ondemand_blks_index(
 
     main_state_file = map_dir / "oz_index_blk_state.json"
     use_main_state = False
-    if main_state_file.is_file() and not cfg.is_cdn_workspace_root(game_root):
+    if main_state_file.is_file():
         try:
             st_doc = json.loads(main_state_file.read_text(encoding="utf-8", errors="ignore"))
             if st_doc.get("files_root") == str(files_root):
@@ -3648,7 +3701,6 @@ def sync_ondemand_blks_index(
     # If ZZZ.bin already covers all local .blks for this root and no incremental state cache exists yet, skip full rescan.
     if (
         active_matches
-        and not cfg.is_cdn_workspace_root(game_root)
         and not state_file.is_file()
         and meta_blk_count >= len(scan_candidates)
     ):
@@ -3669,7 +3721,7 @@ def sync_ondemand_blks_index(
                 total_blk_count=len(scan_candidates),
                 log_cb=log_cb,
                 precomputed_prio=precomputed_prio,
-                merge_prebuilt=True,
+                merge_prebuilt=cfg.is_cdn_workspace_root(game_root),
             )
             return True
         return False
@@ -3737,7 +3789,7 @@ def sync_ondemand_blks_index(
             total_blk_count=len(scan_candidates),
             log_cb=log_cb,
             precomputed_prio=precomputed_prio,
-            merge_prebuilt=True,
+            merge_prebuilt=cfg.is_cdn_workspace_root(game_root),
         )
     finally:
         for sl in shard_lists:

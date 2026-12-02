@@ -64,7 +64,10 @@ APP_DIR = Path(__file__).resolve().parent.parent
 CONFIG_DIR = _resolve_config_dir()
 DATA_DIR = _resolve_data_dir()
 TOOLS_DIR = DATA_DIR / "tools"
+CRASH_REPORTS_DIR = DATA_DIR / "crash_reports"
 CONFIG_FILE = CONFIG_DIR / "config.json"
+GITHUB_REPO = "bcan77/OpenZenless"
+GITHUB_ISSUES_URL = f"https://github.com/{GITHUB_REPO}/issues/new"
 
 
 _STDIO_LOG_FH = None
@@ -192,17 +195,68 @@ def set_cdn_preferences(auto_pull: bool | None = None, region: str | None = None
         save_user_config(upd)
 
 
+def is_auto_error_reporting_enabled() -> bool:
+    """Return True when automatic crash/error capture and reporting prompts are enabled."""
+    env = os.environ.get("OPENZENLESS_AUTO_ERROR_REPORT", "").strip().lower()
+    if env in ("0", "false", "no", "off"):
+        return False
+    if env in ("1", "true", "yes", "on"):
+        return True
+    val = load_user_config().get("auto_error_reporting")
+    return True if val is None else bool(val)
+
+
+def set_auto_error_reporting(enabled: bool) -> None:
+    """Persist the automatic error reporting preference."""
+    save_user_config({"auto_error_reporting": bool(enabled)})
+
+
 def is_cdn_workspace_root(game_root: Path) -> bool:
     """Return True if game_root is an initialized OpenZenless On-Demand / CDN workspace."""
     if not game_root.exists():
         return False
-    for cand in (
-        game_root / ".openzenless_cdn_state.json",
-        game_root / "ZenlessZoneZero_Data" / "StreamingAssets" / ".openzenless_cdn_state.json",
+    state_path = next(
+        (
+            cand
+            for cand in (
+                game_root / ".openzenless_cdn_state.json",
+                game_root / "ZenlessZoneZero_Data" / "StreamingAssets" / ".openzenless_cdn_state.json",
+            )
+            if cand.is_file()
+        ),
+        None,
+    )
+    if state_path is None:
+        return False
+    # Full Android installs (or direct `files/` roots) remain local installs even after targeted CDN pulls.
+    if (
+        (game_root / "files" / "Blocks").is_dir()
+        or (game_root / "files" / "res_version_persist").is_file()
+        or (game_root / "res_version_persist").is_file()
     ):
-        if cand.is_file():
-            return True
-    return False
+        return False
+    try:
+        doc = json.loads(state_path.read_text(encoding="utf-8", errors="ignore"))
+    except Exception:
+        doc = {}
+    if isinstance(doc, dict) and doc.get("mode") == "on_demand":
+        return True
+    if (game_root / "ZenlessZoneZero.exe").is_file():
+        return False
+    sa_blocks = game_root / "ZenlessZoneZero_Data" / "StreamingAssets" / "Blocks"
+    blocks_dir = sa_blocks if sa_blocks.is_dir() else (game_root / "Blocks")
+    if blocks_dir.is_dir():
+        blk_count = 0
+        try:
+            with os.scandir(blocks_dir) as it:
+                for entry in it:
+                    if entry.name.lower().endswith(".blk"):
+                        blk_count += 1
+                        if blk_count >= 200:
+                            return False
+        except OSError:
+            pass
+    return True
 
 
 def detect_default_game_root() -> Path:
@@ -269,7 +323,7 @@ if not (CACHE_DIR / "asset_map").exists() and (_LEGACY_TMP_CACHE / "asset_map").
 ASSETS_DIR = APP_DIR / "assets"
 TOON_PRESETS_DIR = ASSETS_DIR / "toon_presets"
 LOGO_HEADER = ASSETS_DIR / "OpenZenless_Header.png"
-LOGO_ICON = ASSETS_DIR / "OpenZenless_WhiteText.png"
+LOGO_ICON = ASSETS_DIR / "OpenZenless_AppLogo.png"
 SECTIONS_INDEX_FILE = APP_DIR / "texture_sections_index.json"
 ANIMEWWISE_DIR = EXTRACTOR_ROOT / "tools" / "AnimeWwise"
 NAP_MAP_FILE = ANIMEWWISE_DIR / "maps" / "nap.map"

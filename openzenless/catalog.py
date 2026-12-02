@@ -36,6 +36,22 @@ CHAR_ALT_FORM_PARENTS: dict[str, str] = {
     "SilverAnby": "Anbi",
     "SPBilly": "Billy",
     "AriaRobot": "AriaIdol",
+    "Lindverne": "Sunbringer",
+    "CampusLead": "Sunbringer",
+}
+CHAR_MULTI_PERSONA_FAMILIES: dict[str, dict] = {
+    "Sunbringer": {
+        "group_label": "Sunbringer(s)",
+        "persona_stems": ("Sunbringer", "Lindverne", "CampusLead"),
+        "persona_labels": {
+            "Sunbringer": "Eldreda Sunbringer",
+            "Lindverne": "Lindverne Sunbringer",
+            "CampusLead": "Dracaene Sunbringer",
+        },
+        "skin_labels": {
+            "Moonlit": "Casual",
+        },
+    },
 }
 _COMPANION_TOKENS = frozenset({
     "anastacia", "drusilla", "wood", "kuriaki", "kuriakiweapon",
@@ -57,12 +73,14 @@ CHAR_CODENAME_ALIASES: dict[str, str] = {
     "Azural": "Dialyn",
     "BanYue": "Banyue",
     "Brujas": "Orphie & Magus",
+    "CampusLead": "Dracaene",
     "Clara": "Piper",
     "HugoVlad": "Hugo Vlad",
     "JaneDoe": "Jane Doe",
     "Jufufu": "Ju Fufu",
     "Lisa": "Grace",
     "Longinus": "Soldier 11",
+    "Misty": "The Storyteller",
     "NangongYu": "Nangong Yu",
     "Norano": "Komano Manato",
     "Nostradamus": "Nicole",
@@ -74,6 +92,7 @@ CHAR_CODENAME_ALIASES: dict[str, str] = {
     "SilverAnby": "Soldier 0 - Anby",
     "SPBilly": "Starlight - Billy",
     "Summer": "Sunna",
+    "Sunbringer": "Eldreda",
     "Tsubaki": "Nekomata",
     "Unagi": "Miyabi",
     "XiaoZhao": "Zhao",
@@ -97,6 +116,7 @@ CHAR_FULL_NAMES: dict[str, str] = {
     "Brujas": "Orphie Magnusson & Magus",
     "Burnice": "Burnice White",
     "Caesar": "Caesar King",
+    "CampusLead": "Dracaene Sunbringer",
     "Cissia": "Cissia",
     "Clara": "Piper Wheel",
     "Claret": "Claret Flint",
@@ -107,12 +127,15 @@ CHAR_FULL_NAMES: dict[str, str] = {
     "HugoVlad": "Hugo Vlad",
     "JaneDoe": "Jane Doe",
     "Jufufu": "Ju Fufu",
+    "Kafka": "Kafka",
     "Lighter": "Lighter",
+    "Lindverne": "Lindverne Sunbringer",
     "Lisa": "Grace Howard",
     "Longinus": "Soldier 11",
     "Lucia": "Lucia Elowen",
     "Lucy": "Luciana de Montefio",
     "Lycaon": "Von Lycaon",
+    "Misty": "The Storyteller",
     "NangongYu": "Nangong Yu",
     "Norano": "Komano Manato",
     "Norma": "Norma Hollowell",
@@ -128,6 +151,7 @@ CHAR_FULL_NAMES: dict[str, str] = {
     "Remielle": "Remielle Dan",
     "RemielleOrigin": "Remielle Dan",
     "Rina": "Alexandrina Sebastiane",
+    "Robin": "Robin",
     "Seed": "Seed",
     "Seth": "Seth Lowell",
     "Severian": "Severian Lowell",
@@ -135,7 +159,7 @@ CHAR_FULL_NAMES: dict[str, str] = {
     "SilverAnby": "Soldier 0 - Anby",
     "SPBilly": "Starlight - Billy Kid",
     "Summer": "Sunna",
-    "Sunbringer": "Sunbringer",
+    "Sunbringer": "Eldreda Sunbringer",
     "Trigger": "Trigger",
     "Tsubaki": "Nekomiya Mana",
     "Unagi": "Hoshimi Miyabi",
@@ -256,10 +280,13 @@ WENGINE_CATALOG: dict[str, tuple[str, str]] = {
     "Weapon_S_1571": ("Chief Sidekick", "Norma"),
     "Weapon_S_1581": ("Ode of Resurrected Wings", "Remielle"),
     "Weapon_S_1591": ("Knight's Extolment", "Sigrid"),
+    "Weapon_S_1601": ("", "Sunbringer"),
     "Weapon_S_1611": ("Crimson Thirst", "Claret"),
     "Weapon_S_1621": ("Crimson Moon Casket", "Roxy Ifrita Pryce"),
     "Weapon_S_1631": ("Incarcerating Grip", "Severian"),
     "Weapon_S_1641": ("Plume of Rebirth", "Phoenix"),
+    "Weapon_S_1651": ("", "Kafka"),
+    "Weapon_S_1661": ("", "Robin"),
 }
 
 _RUNTIME_TEXTMAP_CACHE: tuple[tuple[int, int] | None, dict] = (None, {})
@@ -304,6 +331,10 @@ def wengine_display_name(wid: str) -> str:
         if wname:
             tag = f"[{rank}] {wname}" if rank else wname
             return f"{tag} — {owner}" if owner else tag
+        if owner:
+            base = split_camel(re.sub(r"^Weapon_[ABS]_", "", wid).replace("_", " "))
+            tag = f"[{rank}] {base}" if rank else base
+            return f"{tag} — {owner}"
     clean = split_camel(wid.removeprefix("Weapon_").replace("_", " "))
     return f"[{rank}] {clean}" if rank and not clean.startswith(rank) else clean
 
@@ -324,7 +355,7 @@ def get_agent_signature_wengine(char_id: str) -> tuple[str, str] | None:
         if not owner or not wname:
             continue
         ol = owner.lower()
-        if ol in keys or any(k and ol.startswith(k) for k in keys):
+        if ol in keys or any(k and (ol.startswith(k) or k.endswith(f" {ol}")) for k in keys):
             prio = 0 if wid.startswith("Weapon_S_") else 1
             matches.append((prio, wid, wname))
     if not matches:
@@ -422,6 +453,12 @@ def _parse_char(cid: str) -> tuple[str, str, str] | None:
     if m:
         return m.group(1), m.group(2), m.group(3)
     return None
+
+
+def char_full_name(cid: str) -> str:
+    """Return the verified full character name for ``cid`` if present in ``CHAR_FULL_NAMES``."""
+    p = _parse_char(cid)
+    return CHAR_FULL_NAMES.get(p[2], "") if p else ""
 
 
 def _is_renamed_alias(raw: str, alias: str) -> bool:
@@ -551,6 +588,8 @@ def find_family_roots(index: dict[str, dict], bases: dict[str, str] | None = Non
             fam_display = CHAR_CODENAME_ALIASES.get(fam_stem, split_camel(fam_stem))
         elif p_fam and p_fam[2] in ("AriaIdol",):
             fam_display = "Aria"
+        elif p_fam and p_fam[2] == "Sunbringer":
+            fam_display = "Sunbringer"
         else:
             fam_display = CHAR_CODENAME_ALIASES.get(p_fam[2], split_camel(p_fam[2])) if p_fam else display_name(family_root)
         fam_key = fam_display.lower()
@@ -602,6 +641,7 @@ def find_family_roots(index: dict[str, dict], bases: dict[str, str] | None = Non
             "family_root": family_root,
             "base_id": base_id or (alt_top if is_alt else (family_root if cid in sibling_primary and cid != family_root else None)),
             "is_alt": is_alt,
+            "is_alt_skin": is_alt_skin,
             "rel_kind": rel_kind,
             "tier": tier,
         }
@@ -803,17 +843,27 @@ def classify_characters(index: dict[str, dict]) -> dict[str, dict]:
         p_fam_root = _parse_char(fam_root)
         fam_prefix_ok = bool(p and p_fam_root and p[2].replace("_", "").lower().startswith(p_fam_root[2].replace("_", "").lower()))
         short_parent = fam_root if (base and fam_root != base and kind in ("variant", "companion", "attachment") and fam_prefix_ok) else (parent_id or base)
-        p_sp = _parse_char(short_parent) if short_parent else None
-        if p_sp and p and not p[2].replace("_", "").lower().startswith(p_sp[2].replace("_", "").lower()):
-            # Handles AriaRobotNote under AriaIdol -> "Robot — Note"
-            pa_root = CHAR_ALT_FORM_PARENTS.get(_parse_char(base)[2]) if base and _parse_char(base) else None
-            if pa_root == "AriaIdol" and p[2].startswith("Aria"):
-                short_lbl = split_camel(p[2][len("Aria"):])
-                short_lbl = f"Robot — {short_lbl[5:].strip()}" if short_lbl.startswith("Robot ") else short_lbl
-            else:
-                short_lbl = disp
+        is_alt_skin = bool(fmeta and fmeta.get("is_alt_skin"))
+        if cid == fam_root:
+            short_lbl = disp
+        elif kind == "alt_form":
+            short_lbl = short_child_label(cid, parent_id=short_parent, kind=kind)
+        elif is_alt_skin and base:
+            base_clean = re.sub(r"\s*\([^)]*\)$", "", display_name(base)).strip()
+            tail_lbl = short_child_label(cid, parent_id=base, kind=kind)
+            short_lbl = f"{base_clean} — {tail_lbl}"
         else:
-            short_lbl = short_child_label(cid, parent_id=short_parent, kind=kind) if cid != fam_root else disp
+            p_sp = _parse_char(short_parent) if short_parent else None
+            if p_sp and p and not p[2].replace("_", "").lower().startswith(p_sp[2].replace("_", "").lower()):
+                # Handles AriaRobotNote under AriaIdol -> "Aria Robot — Note"
+                pa_root = CHAR_ALT_FORM_PARENTS.get(_parse_char(base)[2]) if base and _parse_char(base) else None
+                if pa_root == "AriaIdol" and p[2].startswith("Aria"):
+                    short_lbl = split_camel(p[2][len("Aria"):])
+                    short_lbl = f"Robot — {short_lbl[5:].strip()}" if short_lbl.startswith("Robot ") else short_lbl
+                else:
+                    short_lbl = disp
+            else:
+                short_lbl = short_child_label(cid, parent_id=short_parent, kind=kind)
 
         out[cid] = {
             "id": cid,
@@ -833,6 +883,83 @@ def classify_characters(index: dict[str, dict]) -> dict[str, dict]:
             "sort": (fam_key, tier, disp.lower()),
         }
     return out
+
+
+def _build_nested_tree_children(
+    members: list[dict],
+    primary: dict,
+    mp_cfg: dict | None,
+) -> list[dict]:
+    """Build arbitrarily nested ``tree_children`` nodes for multi-persona and standard families."""
+    if mp_cfg is not None:
+        persona_stems: tuple[str, ...] = tuple(mp_cfg.get("persona_stems") or ())
+        persona_labels: dict[str, str] = mp_cfg.get("persona_labels") or {}
+        skin_labels: dict[str, str] = mp_cfg.get("skin_labels") or {}
+        att_labels: dict[str, str] = mp_cfg.get("attachment_labels") or {}
+
+        stem_to_member: dict[str, dict] = {}
+        for m in members:
+            pm = _parse_char(m["id"])
+            if pm and pm[2] in persona_stems and pm[2] not in stem_to_member:
+                stem_to_member[pm[2]] = m
+
+        persona_ids = {stem_to_member[s]["id"] for s in persona_stems if s in stem_to_member}
+        used_ids: set[str] = set()
+        top_nodes: list[dict] = []
+
+        for p_stem in persona_stems:
+            pm_info = stem_to_member.get(p_stem)
+            if pm_info is None:
+                continue
+            pid_p = pm_info["id"]
+            used_ids.add(pid_p)
+            p_label = persona_labels.get(p_stem, pm_info["display"])
+            first_name = p_label.split()[0] if p_label else pm_info["display"]
+
+            sub_nodes: list[dict] = []
+            for cm in members:
+                if cm["id"] == pid_p or cm["id"] in persona_ids:
+                    continue
+                if cm.get("base") != pid_p:
+                    continue
+                used_ids.add(cm["id"])
+                pc = _parse_char(cm["id"])
+                suffix = pc[2][len(p_stem):].lstrip("_") if (pc and pc[2].lower().startswith(p_stem.lower())) else ""
+                if cm["kind"] == "attachment":
+                    tail = att_labels.get(suffix, split_camel(suffix.replace("_", " ")) or "Weapon")
+                    clabel = f"{first_name} — {tail}"
+                else:
+                    s_lbl = skin_labels.get(suffix, split_camel(suffix.replace("_", " ")) or cm["short_label"])
+                    clabel = f"{first_name} ({s_lbl})" if cm["kind"] == "variant" else f"{first_name} — {s_lbl}"
+                sub_nodes.append({**cm, "tree_label": clabel, "tree_children": []})
+
+            sub_nodes.sort(key=lambda n: (n.get("sort", ("", 0, ""))[1], n["tree_label"].lower()))
+            top_nodes.append({**pm_info, "tree_label": p_label, "tree_children": sub_nodes})
+
+        for m in members:
+            if m["id"] not in used_ids:
+                top_nodes.append({**m, "tree_label": m["short_label"], "tree_children": []})
+        return top_nodes
+
+    root_id = primary["id"]
+    node_map: dict[str, dict] = {
+        m["id"]: {**m, "tree_label": m["short_label"], "tree_children": []}
+        for m in members
+        if m["id"] != root_id
+    }
+    top_nodes = []
+    for m in members:
+        cid = m["id"]
+        if cid == root_id:
+            continue
+        node = node_map[cid]
+        parent_id = m.get("base")
+        if parent_id and parent_id != cid and parent_id != root_id and parent_id in node_map:
+            node["tree_label"] = short_child_label(cid, parent_id=parent_id, kind=m["kind"])
+            node_map[parent_id]["tree_children"].append(node)
+        else:
+            top_nodes.append(node)
+    return top_nodes
 
 
 def build_character_tree(index: dict[str, dict], include_bangboo: bool = False) -> list[dict]:
@@ -856,14 +983,20 @@ def build_character_tree(index: dict[str, dict], include_bangboo: bool = False) 
         p_parsed = _parse_char(primary["id"])
         role = "proxy" if (primary["kind"] == "proxy" or (p_parsed and p_parsed[2] in CHAR_PROXY_STEMS)) else "agent"
         all_issues = list(dict.fromkeys(iss for m in members for iss in m.get("issues", [])))
+        mp_cfg = CHAR_MULTI_PERSONA_FAMILIES.get(p_parsed[2]) if p_parsed else None
+        group_label = mp_cfg["group_label"] if mp_cfg else primary["display"]
+        tree_children = _build_nested_tree_children(members, primary, mp_cfg)
         groups.append({
             "family_key": fkey,
             "display": primary["display"],
+            "group_label": group_label,
+            "is_multi_persona": bool(mp_cfg),
             "family_display": primary["family_display"],
             "primary_id": primary["id"],
             "primary_info": primary,
             "role": role,
             "children": children,
+            "tree_children": tree_children,
             "member_ids": [primary["id"], *(c["id"] for c in children)],
             "skin_count": skin_cnt,
             "alt_count": alt_cnt,
@@ -871,7 +1004,7 @@ def build_character_tree(index: dict[str, dict], include_bangboo: bool = False) 
             "attachment_count": att_cnt,
             "issues": all_issues,
         })
-    groups.sort(key=lambda g: g["display"].lower())
+    groups.sort(key=lambda g: g["group_label"].lower())
     return groups
 
 

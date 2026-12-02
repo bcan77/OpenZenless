@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-VERSION="${1:-0.5.0-v1PR}"
+VERSION="${1:-1.0.0}"
 ARCH="${ARCH:-$(uname -m)}"
 APPDIR="$ROOT/dist/OpenZenless.AppDir"
 OUT_APPIMAGE="$ROOT/dist/OpenZenless-${VERSION}-${ARCH}.AppImage"
@@ -24,8 +24,8 @@ cp -r "$ROOT/openzenless" "$ROOT/assets" "$ROOT/docs" "$APPDIR/usr/share/openzen
 find "$APPDIR/usr/share/openzenless" -name "__pycache__" -type d -exec rm -rf {} +
 find "$APPDIR/usr/share/openzenless" -name "*.py[cod]" -delete
 
-# Generate a square 256x256 PNG icon from OpenZenless_WhiteText.png
-python3 - "$ROOT/assets/OpenZenless_WhiteText.png" "$APPDIR/openzenless.png" <<'PY'
+# Generate a square 256x256 PNG icon from OpenZenless_AppLogo.png
+python3 - "$ROOT/assets/OpenZenless_AppLogo.png" "$APPDIR/openzenless.png" <<'PY'
 import sys
 from PIL import Image
 src = Image.open(sys.argv[1]).convert("RGBA")
