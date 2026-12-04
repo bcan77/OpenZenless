@@ -1127,6 +1127,182 @@ def resolve_material_textures(dest_dir: Path) -> tuple[dict[str, str], list[str]
     return mat_to_tex, needed_blks, needed_tex
 
 
+def load_game_materials(model_dir: Path) -> dict[str, dict]:
+    """Parse Unity Material/*.json sidecar properties for GLB shader/transparency refinement."""
+    json_files: list[Path] = []
+    for cand in (model_dir / "Material", model_dir / "Animator" / "Materials"):
+        if cand.is_dir():
+            json_files.extend(sorted(cand.glob("*.json")))
+    if model_dir.is_dir():
+        for mat_sub in sorted(model_dir.rglob("Materials")):
+            if mat_sub.is_dir():
+                json_files.extend(sorted(mat_sub.glob("*.json")))
+    if not json_files:
+        return {}
+    out: dict[str, dict] = {}
+    parsed: list[tuple[str, dict]] = []
+    seen_keys: set[str] = set()
+    pid_to_tex: dict[int, str] = {}
+    for p in json_files:
+        key = p.stem.lower()
+        if key in seen_keys:
+            continue
+        seen_keys.add(key)
+        try:
+            d = json.loads(p.read_text(encoding="utf-8", errors="ignore"))
+        except Exception:
+            continue
+        parsed.append((key, d))
+        te_scan = (d.get("m_SavedProperties") or {}).get("m_TexEnvs") or {}
+        if isinstance(te_scan, dict):
+            for sv in te_scan.values():
+                tx = sv.get("m_Texture") if isinstance(sv, dict) else None
+                if not isinstance(tx, dict):
+                    continue
+                pid = tx.get("m_PathID")
+                nm = tx.get("m_Name") or tx.get("Name")
+                if (
+                    isinstance(pid, int)
+                    and not isinstance(pid, bool)
+                    and pid != 0
+                    and isinstance(nm, str)
+                    and nm.strip()
+                    and pid not in pid_to_tex
+                ):
+                    pid_to_tex[pid] = Path(nm.strip()).stem.lower()
+
+    for key, d in parsed:
+        try:
+            shader = str((d.get("m_Shader") or {}).get("Name") or (d.get("m_Shader") or {}).get("m_Name") or "")
+            sh_low = shader.lower()
+            sp = d.get("m_SavedProperties") or {}
+            fl = sp.get("m_Floats") or {}
+            cl = sp.get("m_Colors") or {}
+            te = sp.get("m_TexEnvs") or {}
+            col_d = cl.get("_BaseColor") or cl.get("_Color")
+            shallow_d = cl.get("_ShallowColor")
+            deep_d = cl.get("_DeepColor")
+            shadow_d = cl.get("_ShadowColor")
+            spec_d = cl.get("_SpecularColor")
+            rim_d = cl.get("_RimGlowLightColor")
+            if isinstance(rim_d, dict):
+                rr, rg, rb = float(rim_d.get("r", 1.0)), float(rim_d.get("g", 1.0)), float(rim_d.get("b", 1.0))
+                max_c = max(rr, rg, rb, 1e-4)
+                scale = min(1.0 / max_c, 1.8) if max_c < 0.8 else 1.0
+                rim_col = (
+                    max(0.0, min(1.0, rr * scale)),
+                    max(0.0, min(1.0, rg * scale)),
+                    max(0.0, min(1.0, rb * scale)),
+                )
+            else:
+                rim_col = (1.0, 1.0, 1.0)
+            main_tex: str | None = None
+            fallback_non_diff: str | None = None
+            for slot in ("_BaseMap", "_BaseColorMap", "_ColorIDMap", "_MainTex", "_DiffuseTex", "_Diffuse"):
+                sv = te.get(slot)
+                tx = sv.get("m_Texture") if isinstance(sv, dict) else None
+                if isinstance(tx, dict):
+                    nm = tx.get("m_Name") or tx.get("Name")
+                    cand: str | None = None
+                    if isinstance(nm, str) and nm.strip():
+                        cand = Path(nm.strip()).stem.lower()
+                    else:
+                        pid = tx.get("m_PathID")
+                        if isinstance(pid, int) and not isinstance(pid, bool) and pid != 0 and pid in pid_to_tex:
+                            cand = pid_to_tex[pid]
+                    if cand:
+                        if cand.endswith(("_n", "_m")):
+                            if fallback_non_diff is None:
+                                fallback_non_diff = cand
+                            continue
+                        main_tex = cand
+                        break
+            if main_tex is None and fallback_non_diff is not None:
+                main_tex = fallback_non_diff
+            is_water = ("water" in sh_low) or (
+                main_tex is None and "_water_" in key and isinstance(shallow_d, dict)
+            )
+            if isinstance(col_d, dict):
+                mat_color: tuple[float, float, float, float] | None = (
+                    float(col_d.get("r", 1.0)),
+                    float(col_d.get("g", 1.0)),
+                    float(col_d.get("b", 1.0)),
+                    float(col_d.get("a", 1.0)),
+                )
+            else:
+                mat_color = None
+            if is_water and main_tex is None:
+                if isinstance(shallow_d, dict) and isinstance(deep_d, dict):
+                    mat_color = (
+                        float(shallow_d.get("r", 0.14)) * 0.65 + float(deep_d.get("r", 0.0)) * 0.35,
+                        float(shallow_d.get("g", 0.38)) * 0.65 + float(deep_d.get("g", 0.71)) * 0.35,
+                        float(shallow_d.get("b", 0.48)) * 0.65 + float(deep_d.get("b", 1.0)) * 0.35,
+                        0.78,
+                    )
+                elif isinstance(shallow_d, dict):
+                    mat_color = (
+                        float(shallow_d.get("r", 0.14)),
+                        float(shallow_d.get("g", 0.38)),
+                        float(shallow_d.get("b", 0.48)),
+                        0.78,
+                    )
+                else:
+                    mat_color = (0.14, 0.42, 0.56, 0.78)
+            is_transparent_sh = "transparent" in sh_low
+            is_glass_key = (key == "glass") or ("_glass" in key)
+            is_decal = (not shader and "_BaseColorMap" in te) or ("_decal_" in key)
+            raw_alpha_clip = float(fl.get("_AlphaClip", 0.0)) >= 0.5
+            cutoff = float(fl.get("_Cutoff", 0.5))
+            raw_blend = float(fl.get("_Blend", 0.0)) >= 0.5
+            if main_tex is None and (is_transparent_sh or is_glass_key):
+                if mat_color is not None and mat_color[3] <= 0.05:
+                    mat_color = (mat_color[0], mat_color[1], mat_color[2], 0.32)
+                alpha_clip = False
+                blend = True
+            elif is_transparent_sh and raw_alpha_clip and cutoff >= 0.95:
+                alpha_clip = False
+                blend = True
+            else:
+                alpha_clip = raw_alpha_clip
+                blend = raw_blend or is_transparent_sh or is_water
+            out[key] = {
+                "shader": shader,
+                "is_decal": is_decal,
+                "is_water": is_water,
+                "color": mat_color,
+                "alpha_clip": alpha_clip,
+                "cutoff": cutoff,
+                "blend": blend,
+                "double_sided": float(fl.get("_Cull", 2.0)) < 0.5,
+                "smoothness": max(0.025, min(0.14, float(fl.get("_AlbedoSmoothness", 0.05)))),
+                "specular": max(
+                    0.06,
+                    min(0.85, float(fl.get("_ToonSpecular", 0.015)) * 12.0 + float(fl.get("_SpecIntensity", 0.1)) * 0.55),
+                ),
+                "rim_glow": max(0.0, min(1.0, float(fl.get("_RimGlow", 0.35)))),
+                "rim_color": rim_col,
+                "shallow_tint": (
+                    max(0.65, min(1.0, float(shallow_d.get("r", 0.94)))),
+                    max(0.65, min(1.0, float(shallow_d.get("g", 0.91)))),
+                    max(0.65, min(1.0, float(shallow_d.get("b", 0.93)))),
+                ) if isinstance(shallow_d, dict) else (0.94, 0.91, 0.93),
+                "shadow_tint": (
+                    max(0.62, min(1.0, float(shadow_d.get("r", 0.84)))),
+                    max(0.62, min(1.0, float(shadow_d.get("g", 0.80)))),
+                    max(0.62, min(1.0, float(shadow_d.get("b", 0.86)))),
+                ) if isinstance(shadow_d, dict) else (0.84, 0.80, 0.86),
+                "spec_color": (
+                    max(0.0, min(1.4, float(spec_d.get("r", 1.0)))),
+                    max(0.0, min(1.4, float(spec_d.get("g", 1.0)))),
+                    max(0.0, min(1.4, float(spec_d.get("b", 1.0)))),
+                ) if isinstance(spec_d, dict) else (1.0, 1.0, 1.0),
+                "main_tex": main_tex,
+            }
+        except Exception:
+            pass
+    return out
+
+
 def load_stage_texture_blocks(stage_name: str) -> tuple[list[str], str]:
     map_dir = cfg.CACHE_DIR / "asset_map"
     p = map_dir / "stage_prefix_blocks_auto.json"

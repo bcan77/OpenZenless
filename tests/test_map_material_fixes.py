@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from openzenless import tools, viewer3d
+from openzenless import indexer, tools
 
 
 _UPSTREAM_MODEL_CONVERTER_OTHER_SECTIONS = """using Newtonsoft.Json;
@@ -414,7 +414,7 @@ class TestMapMaterialFixes(unittest.TestCase):
                 }),
                 encoding="utf-8",
             )
-            gm = viewer3d._load_game_materials(Path(td))
+            gm = indexer.load_game_materials(Path(td))
             self.assertIn("glass", gm)
             glass = gm["glass"]
             self.assertFalse(glass["alpha_clip"])
