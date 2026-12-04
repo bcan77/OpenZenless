@@ -127,6 +127,7 @@ class GLSubMesh:
     shallow_tint: tuple[float, float, float] = (0.94, 0.91, 0.93)
     shadow_tint: tuple[float, float, float] = (0.84, 0.80, 0.86)
     spec_color: tuple[float, float, float] = (1.0, 1.0, 1.0)
+    emissive_factor: tuple[float, float, float] = (0.0, 0.0, 0.0)
     is_face: bool = False
     node_name: str = ""
     mat_name: str = ""
@@ -653,11 +654,17 @@ def _load_game_materials(model_dir: Path) -> dict[str, dict]:
                 else:
                     mat_color = (0.14, 0.42, 0.56, 0.78)
             is_transparent_sh = "transparent" in sh_low
+            is_glass_key = (key == "glass") or ("_glass" in key)
             is_decal = (not shader and "_BaseColorMap" in te) or ("_decal_" in key)
             raw_alpha_clip = float(fl.get("_AlphaClip", 0.0)) >= 0.5
             cutoff = float(fl.get("_Cutoff", 0.5))
             raw_blend = float(fl.get("_Blend", 0.0)) >= 0.5
-            if is_transparent_sh and raw_alpha_clip and cutoff >= 0.95:
+            if main_tex is None and (is_transparent_sh or is_glass_key):
+                if mat_color is not None and mat_color[3] <= 0.05:
+                    mat_color = (mat_color[0], mat_color[1], mat_color[2], 0.32)
+                alpha_clip = False
+                blend = True
+            elif is_transparent_sh and raw_alpha_clip and cutoff >= 0.95:
                 alpha_clip = False
                 blend = True
             else:
@@ -1120,6 +1127,7 @@ def load_glb_scene(path: Path) -> GLScene:
                 alpha_cutoff = 0.5
                 double_sided = False
                 mat_name = ""
+                emissive_factor = (0.0, 0.0, 0.0)
                 mat_idx = _g(prim, "material")
                 if mat_idx is not None and mat_idx < len(materials):
                     mat = materials[mat_idx]
@@ -1129,6 +1137,9 @@ def load_glb_scene(path: Path) -> GLScene:
                     if ac is not None:
                         alpha_cutoff = float(ac)
                     double_sided = bool(_g(mat, "doubleSided"))
+                    ef = _g(mat, "emissiveFactor")
+                    if ef and len(ef) >= 3:
+                        emissive_factor = (float(ef[0]), float(ef[1]), float(ef[2]))
                     pbr = _g(mat, "pbrMetallicRoughness")
                     if pbr is not None:
                         bcf = _g(pbr, "baseColorFactor")
@@ -1222,11 +1233,14 @@ def load_glb_scene(path: Path) -> GLScene:
                 if gm is not None:
                     if gm["color"] is not None and tex_data is None:
                         color = gm["color"]
-                    if gm["alpha_clip"]:
+                    if gm["alpha_clip"] and tex_data is not None:
                         alpha_mode = "MASK"
                         alpha_cutoff = gm["cutoff"]
                     elif gm["blend"]:
-                        alpha_mode = "BLEND"
+                        if tex_data is not None and tex_data[3] >= 250:
+                            alpha_mode = "OPAQUE"
+                        else:
+                            alpha_mode = "BLEND"
                     elif not is_sky and not is_decal:
                         alpha_mode = "OPAQUE"
                     if gm["double_sided"]:
@@ -1293,6 +1307,7 @@ def load_glb_scene(path: Path) -> GLScene:
                         shallow_tint=shallow_tint,
                         shadow_tint=shadow_tint,
                         spec_color=spec_color,
+                        emissive_factor=emissive_factor,
                         is_face=is_face,
                         node_name=n_name,
                         mat_name=mat_name,
@@ -1845,6 +1860,7 @@ _TOON_FRAG = """
 uniform sampler2D u_tex;
 uniform int u_use_tex;
 uniform vec4 u_color;
+uniform vec3 u_emissive;
 uniform int u_alpha_mode;
 uniform float u_alpha_cutoff;
 uniform int u_is_sky;
@@ -1966,7 +1982,8 @@ void main() {
         float diff = 0.86 + 0.14 * (dot(Nn, L_flat) * 0.5 + 0.5);
         lit = base.rgb * diff;
     }
-    gl_FragColor = vec4(clamp(lit, 0.0, 1.0), u_alpha_mode == 2 ? base.a : 1.0);
+    lit = clamp(lit + u_emissive, 0.0, 1.0);
+    gl_FragColor = vec4(lit, u_alpha_mode == 2 ? base.a : 1.0);
 }
 """
 
@@ -2746,7 +2763,7 @@ class GLBViewport(QOpenGLWidget):
             self._u_locs = {
                 name: prog.uniformLocation(name)
                 for name in (
-                    "u_tex", "u_use_tex", "u_color", "u_alpha_mode", "u_alpha_cutoff",
+                    "u_tex", "u_use_tex", "u_color", "u_emissive", "u_alpha_mode", "u_alpha_cutoff",
                     "u_is_sky", "u_is_face", "u_toon_enabled", "u_cam_pos", "u_light_dir",
                     "u_toon_smooth", "u_toon_spec", "u_rim_glow", "u_rim_color",
                     "u_shallow_tint", "u_shadow_tint", "u_spec_color",
@@ -3133,6 +3150,14 @@ class GLBViewport(QOpenGLWidget):
                 if last_u.get("col") != col and ul.get("u_color", -1) >= 0:
                     gl.glUniform4f(ul["u_color"], float(col[0]), float(col[1]), float(col[2]), float(col[3]))
                     last_u["col"] = col
+                if last_u.get("em") != sm.emissive_factor and ul.get("u_emissive", -1) >= 0:
+                    gl.glUniform3f(
+                        ul["u_emissive"],
+                        float(sm.emissive_factor[0]),
+                        float(sm.emissive_factor[1]),
+                        float(sm.emissive_factor[2]),
+                    )
+                    last_u["em"] = sm.emissive_factor
                 if last_u.get("am") != am_int and ul.get("u_alpha_mode", -1) >= 0:
                     gl.glUniform1i(ul["u_alpha_mode"], am_int)
                     last_u["am"] = am_int

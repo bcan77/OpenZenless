@@ -969,22 +969,27 @@ def resolve_and_download_targeted_blks(
         )
         if nap_idx is not None:
             all_bhs: list[int | str] = [x for x in bundle_hashes if x is not None and x != ""]
+            if unmapped and not all_bhs:
+                blk_bh_map = indexer.load_blk_bundle_hashes()
+                for ub in unmapped:
+                    all_bhs.extend(blk_bh_map.get(ub.lower(), ()))
             pc_blks = (
                 nap_idx["resolve_blks"](
                     path_hashes=path_hashes,
                     bundle_hashes=all_bhs,
                     include_deps=include_deps,
                 )
-                if has_hashes
+                if (has_hashes or all_bhs)
                 else []
             )
-            if not pc_blks and unmapped:
+            if not pc_blks and unmapped and all_bhs:
                 blk_bh_map = indexer.load_blk_bundle_hashes()
+                extra_bhs = list(all_bhs)
                 for ub in unmapped:
-                    all_bhs.extend(blk_bh_map.get(ub.lower(), ()))
+                    extra_bhs.extend(blk_bh_map.get(ub.lower(), ()))
                 pc_blks = nap_idx["resolve_blks"](
                     path_hashes=path_hashes,
-                    bundle_hashes=all_bhs,
+                    bundle_hashes=extra_bhs,
                     include_deps=include_deps,
                 )
             for pb_name in pc_blks:

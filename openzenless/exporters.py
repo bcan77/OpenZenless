@@ -22,6 +22,7 @@ from .indexer import (
     _retarget_cab_map_base,
     extract_english_textmap,
     find_english_textmap_blk,
+    load_blk_bundle_hashes,
     load_character_index,
     load_curated_map_index,
     load_font_blocks,
@@ -1561,7 +1562,26 @@ def export_scene_map(
                 req_blks = collect_map_required_blks(sname, entry)
                 st_pre = entry.get("streaming") or {}
                 p_hashes = (st_pre.get("hashes") or ()) if isinstance(st_pre, dict) else ()
-                b_hashes = entry.get("bundle_hashes") or ()
+                b_hashes = list(entry.get("bundle_hashes") or ())
+                if not b_hashes:
+                    primary_blks: list[str] = []
+                    bs_pre = entry.get("base_scene") or {}
+                    if isinstance(bs_pre, dict) and bs_pre.get("blk"):
+                        primary_blks.append(Path(str(bs_pre["blk"]).replace("\\", "/")).name)
+                    for es_pre in entry.get("extra_scenes") or ():
+                        if isinstance(es_pre, dict) and es_pre.get("blk"):
+                            primary_blks.append(Path(str(es_pre["blk"]).replace("\\", "/")).name)
+                    if isinstance(st_pre, dict) and st_pre.get("manifest_blk"):
+                        primary_blks.append(Path(str(st_pre["manifest_blk"]).replace("\\", "/")).name)
+                    if primary_blks:
+                        blk_bh_map = load_blk_bundle_hashes()
+                        seen_bh: set[str] = set()
+                        for pb in primary_blks:
+                            for bh in blk_bh_map.get(pb.lower(), ()):
+                                bhs = str(bh)
+                                if bhs and bhs not in seen_bh:
+                                    seen_bh.add(bhs)
+                                    b_hashes.append(bhs)
                 if req_blks or p_hashes or b_hashes:
                     ensure_required_blks(
                         root,

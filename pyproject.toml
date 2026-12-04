@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "openzenless"
-version = "1.0.0"
+version = "1.0.5"
 description = "OpenIV-style proprietary file viewer, audio organizer, native 3D studio & batch exporter for Zenless Zone Zero"
 readme = "README.md"
 requires-python = ">=3.10"

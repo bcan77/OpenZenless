@@ -679,6 +679,14 @@ def _find_normal_png(mat_name, base_img):
                 return _png_by_stem[_cand_st]
     return None
 
+def _wire_alpha_clip(nt, src_sock, bsdf, cutoff):
+    """Build a Math GREATER_THAN node so glTF exports alphaMode=MASK + alphaCutoff on Blender 4.2+/5.x."""
+    math_nd = nt.nodes.new('ShaderNodeMath')
+    math_nd.operation = 'GREATER_THAN'
+    math_nd.inputs[1].default_value = float(cutoff)
+    nt.links.new(src_sock, math_nd.inputs[0])
+    nt.links.new(math_nd.outputs[0], bsdf.inputs['Alpha'])
+
 for mat in bpy.data.materials:
     if not _mat_nodes_ok(mat):
         continue
@@ -690,13 +698,50 @@ for mat in bpy.data.materials:
     is_cutout_m = any(t in ml for t in ('hair', 'lash', 'leaf', 'tree', 'plant', 'bush', 'grass', 'foliage'))
     is_trans_m = any(t in ml for t in ('sky', 'decal', 'glass', 'fx', 'eff'))
 
-    # Clean Alpha links using Unity Material JSONs so ZZZ shader mask alpha channels stay OPAQUE
+    # Clean Alpha links using Unity Material JSONs / FBX transparency flags so ZZZ mask alpha channels stay OPAQUE
     if bsdf and 'Alpha' in bsdf.inputs:
+        _alpha_def = float(bsdf.inputs['Alpha'].default_value)
+        _fbx_trans = 1.0 - _alpha_def
+        _fbx_clip_cutoff = (
+            max(0.05, min(0.90, (_fbx_trans - 0.001) / 0.008))
+            if (0.0012 <= _fbx_trans <= 0.0090)
+            else None
+        )
+        _fbx_is_blend = (0.015 <= _fbx_trans <= 0.030)
         for _lk in list(bsdf.inputs['Alpha'].links):
+            _src_sock = _lk.from_socket
             _src_img = getattr(_lk.from_node, 'image', None)
             _min_a, _mean_a = _img_alpha_stats(_src_img)
             if not _is_char_dir:
-                nt.links.remove(_lk)
+                if _gm is not None:
+                    if _gm['alpha_clip'] and _min_a < 0.98:
+                        nt.links.remove(_lk)
+                        _wire_alpha_clip(nt, _src_sock, bsdf, _gm['cutoff'])
+                        if hasattr(mat, 'blend_method'):
+                            mat.blend_method = 'CLIP'
+                        if hasattr(mat, 'alpha_threshold'):
+                            mat.alpha_threshold = _gm['cutoff']
+                        mat.use_backface_culling = False
+                    elif _gm['blend'] and _min_a < 0.98:
+                        if hasattr(mat, 'blend_method'):
+                            mat.blend_method = 'BLEND'
+                        mat.use_backface_culling = False
+                    else:
+                        nt.links.remove(_lk)
+                elif _fbx_clip_cutoff is not None and _min_a < 0.98:
+                    nt.links.remove(_lk)
+                    _wire_alpha_clip(nt, _src_sock, bsdf, _fbx_clip_cutoff)
+                    if hasattr(mat, 'blend_method'):
+                        mat.blend_method = 'CLIP'
+                    if hasattr(mat, 'alpha_threshold'):
+                        mat.alpha_threshold = _fbx_clip_cutoff
+                    mat.use_backface_culling = False
+                elif _fbx_is_blend and _min_a < 0.98:
+                    if hasattr(mat, 'blend_method'):
+                        mat.blend_method = 'BLEND'
+                    mat.use_backface_culling = False
+                else:
+                    nt.links.remove(_lk)
             elif _gm is not None:
                 if _gm['alpha_clip'] and _min_a < 0.98:
                     if hasattr(mat, 'blend_method'):
@@ -717,8 +762,15 @@ for mat in bpy.data.materials:
                     mat.alpha_threshold = 0.45
             else:
                 nt.links.remove(_lk)
-        if hasattr(mat, 'blend_method') and not bsdf.inputs['Alpha'].is_linked:
-            mat.blend_method = 'OPAQUE'
+        if _fbx_clip_cutoff is not None or _fbx_is_blend:
+            bsdf.inputs['Alpha'].default_value = 1.0
+        if not bsdf.inputs['Alpha'].is_linked:
+            if float(bsdf.inputs['Alpha'].default_value) < 0.99:
+                if hasattr(mat, 'blend_method'):
+                    mat.blend_method = 'BLEND'
+                mat.use_backface_culling = False
+            elif hasattr(mat, 'blend_method'):
+                mat.blend_method = 'OPAQUE'
     if _gm is not None and _gm['double_sided']:
         mat.use_backface_culling = False
 
@@ -773,9 +825,13 @@ for mat in bpy.data.materials:
             if _sp_k in bsdf.inputs and not bsdf.inputs[_sp_k].is_linked:
                 bsdf.inputs[_sp_k].default_value = _spec
     if bsdf and 'Emission Color' in bsdf.inputs and not bsdf.inputs['Emission Color'].is_linked:
-        if 'Emission Strength' in bsdf.inputs:
-            bsdf.inputs['Emission Strength'].default_value = 0.0
-        bsdf.inputs['Emission Color'].default_value = (0.0, 0.0, 0.0, 1.0)
+        _ec = bsdf.inputs['Emission Color'].default_value
+        if bsdf.inputs['Base Color'].is_linked or max(float(_ec[0]), float(_ec[1]), float(_ec[2])) <= 0.02:
+            if 'Emission Strength' in bsdf.inputs:
+                bsdf.inputs['Emission Strength'].default_value = 0.0
+            bsdf.inputs['Emission Color'].default_value = (0.0, 0.0, 0.0, 1.0)
+        elif 'Emission Strength' in bsdf.inputs:
+            bsdf.inputs['Emission Strength'].default_value = 1.0
     if bsdf and bsdf.inputs['Base Color'].is_linked:
         dc = mat.diffuse_color
         if any(abs(float(dc[k]) - 1.0) > 0.02 for k in range(3)):

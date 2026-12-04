@@ -6,7 +6,9 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from openzenless import adb_import, cdn_downloader
+from unittest import mock
+
+from openzenless import adb_import, cdn_downloader, indexer
 from openzenless import config as cfg
 
 
@@ -139,6 +141,54 @@ class TestCdnAndAdb(unittest.TestCase):
                 encoding="utf-8",
             )
             self.assertFalse(cfg.is_cdn_workspace_root(pc_many))
+
+    def test_resolve_and_download_targeted_blks_resolves_unmapped_alongside_path_hashes(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            stream_pc_blk = root / "ZenlessZoneZero_Data" / "StreamingAssets" / "Blocks" / "pc_stream_1.blk"
+            base_pc_blk = root / "ZenlessZoneZero_Data" / "StreamingAssets" / "Blocks" / "pc_base_1.blk"
+            stream_pc_blk.parent.mkdir(parents=True)
+            stream_pc_blk.write_bytes(b"ok")
+            base_pc_blk.write_bytes(b"ok")
+
+            class _FakeAsset:
+                def __init__(self, name: str):
+                    self.name = name
+
+            def _fake_resolve_blks(path_hashes=(), bundle_hashes=(), include_deps=True):
+                res = []
+                if 12345 in list(path_hashes):
+                    res.append("pc_stream_1.blk")
+                if "987654321" in [str(x) for x in bundle_hashes]:
+                    res.append("pc_base_1.blk")
+                return res
+
+            fake_nap = {"resolve_blks": _fake_resolve_blks}
+            fake_info = {"version": "3.4.0", "manifests_by_field": {"game": "fake_manifest"}}
+            fake_assets = [
+                _FakeAsset("ZenlessZoneZero_Data/StreamingAssets/Blocks/pc_stream_1.blk"),
+                _FakeAsset("ZenlessZoneZero_Data/StreamingAssets/Blocks/pc_base_1.blk"),
+            ]
+
+            with (
+                mock.patch.object(cdn_downloader, "fetch_zzz_cdn_info", return_value=fake_info),
+                mock.patch.object(cdn_downloader, "_load_manifest_assets", return_value=fake_assets),
+                mock.patch.object(cdn_downloader, "ensure_cdn_nap_index", return_value=fake_nap),
+                mock.patch.object(indexer, "load_blk_bundle_hashes", return_value={"3918818678.blk": ["987654321"]}),
+                mock.patch.object(cdn_downloader, "download_targeted_assets", return_value=[]),
+                mock.patch.object(cfg, "resolve_blk_path", side_effect=lambda _r, n: {
+                    "pc_stream_1.blk": stream_pc_blk,
+                    "pc_base_1.blk": base_pc_blk,
+                }.get(n)),
+            ):
+                out = cdn_downloader.resolve_and_download_targeted_blks(
+                    root,
+                    blk_names=["3918818678.blk"],
+                    path_hashes=[12345],
+                    bundle_hashes=[],
+                    include_deps=True,
+                )
+            self.assertEqual({p.name for p in out}, {"pc_stream_1.blk", "pc_base_1.blk"})
 
 
 if __name__ == "__main__":
