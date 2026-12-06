@@ -128,6 +128,8 @@ def _resolve_char_model_key(aname: str) -> tuple[str, str] | None:
         return None
     if aname == "Avatar_Female_Size02_OldSeedSr_NPC":
         return "Avatar_Male_Size03_SeedSr", "fallback"
+    if aname == "Avatar_Female_Size02_LindverneMainStory":
+        return "Avatar_Female_Size02_Lindverne", "base"
     if _OZ_CHAR_BASE_RE.match(aname):
         return aname, "base"
     if _OZ_BANGBOO_BASE_RE.match(aname):
@@ -1654,7 +1656,11 @@ def parse_nap_res_dat(raw: bytes) -> dict:
 def extract_nap_res_dat(blk_path: Path, cache_file: Path | None = None) -> bytes | None:
     """Extract raw `NapAssetBundleIndexAsset` (`Res.dat`) bytes from `2837526243.blk` via AnimeStudio.CLI."""
     if cache_file is not None and cache_file.is_file() and cache_file.stat().st_size > 1_000_000:
-        return cache_file.read_bytes()
+        try:
+            if not blk_path.is_file() or cache_file.stat().st_mtime >= blk_path.stat().st_mtime:
+                return cache_file.read_bytes()
+        except OSError:
+            return cache_file.read_bytes()
     if not blk_path.is_file() or not cfg.can_run_cli():
         return None
     tmp_dir = Path(tempfile.mkdtemp(prefix="oz_res_dat_"))
@@ -2269,6 +2275,53 @@ class _MediaCollector:
         return media, sorted_fonts, sorted_shaders
 
 
+def _score_model_candidate(
+    slot: str,
+    bp: tuple[int, float],
+    lods: list[tuple[str, str]],
+    emb: int,
+    prefab_name: str = "",
+) -> tuple[int, int, int, int, int, int, int, int, int, int, float]:
+    """Score a GameObject/Animator prefab candidate, preferring valid base combat prefabs."""
+    valid_lods = [
+        (gn, mp) for gn, mp in lods
+        if "hairshadow" not in gn.lower()
+        and "hairshadow" not in mp.lower()
+        and not gn.lower().endswith("_lod3")
+        and "_lod3.mesh" not in mp.lower()
+    ]
+    non_weapon = [
+        (gn, mp) for gn, mp in valid_lods
+        if "weapon" not in gn.lower() and "weapon" not in Path(mp).stem.lower()
+    ]
+    has_any = 1 if (valid_lods or emb > 0) else 0
+    has_body = 1 if non_weapon else 0
+    is_combat_base = 1 if (slot == "base" and has_any) else 0
+    slot_rank = 2 if slot == "base" else (1 if slot == "model" else 0)
+    fb_rank = 0
+    if slot == "fallback" and prefab_name:
+        pl = prefab_name.lower()
+        if pl.endswith("_fighting"):
+            fb_rank = 3
+        elif pl.endswith("_npc"):
+            fb_rank = 2
+        elif pl.endswith("_ui"):
+            fb_rank = 1
+    return (
+        has_any,
+        has_body,
+        is_combat_base,
+        len(non_weapon),
+        len(valid_lods),
+        1 if emb > 0 else 0,
+        emb,
+        slot_rank,
+        fb_rank,
+        -bp[0],
+        -bp[1],
+    )
+
+
 def _build_oz_indexes_from_jsonl(
     jsonl_paths: Path | list[Path],
     map_dir: Path,
@@ -2569,40 +2622,30 @@ def _build_oz_indexes_from_jsonl(
     cab_mesh_counts_ci = {(blk.lower(), cab.lower()): mc for (blk, cab), mc in cab_mesh_counts.items()}
 
     def _score_cand(slot: str, cand: tuple[tuple[int, float], str, str, str, str]):
-        bp, b_blk, b_cab, _k, _pn = cand
+        bp, b_blk, b_cab, _k, pn = cand
         lods = lods_by_cab.get((b_blk, b_cab), [])
-        valid_lods = [
-            (gn, mp) for gn, mp in lods
-            if "hairshadow" not in gn.lower()
-            and "hairshadow" not in mp.lower()
-            and not gn.lower().endswith("_lod3")
-            and "_lod3.mesh" not in mp.lower()
-        ]
-        non_weapon = [
-            (gn, mp) for gn, mp in valid_lods
-            if "weapon" not in gn.lower() and "weapon" not in Path(mp).stem.lower()
-        ]
         emb = cab_mesh_counts.get((b_blk, b_cab), 0)
-        slot_rank = 2 if slot == "base" else (1 if slot == "model" else 0)
-        score = (
-            1 if non_weapon else 0,
-            len(non_weapon),
-            len(valid_lods),
-            1 if emb > 0 else 0,
-            emb,
-            slot_rank,
-            -bp[0],
-            -bp[1],
-        )
-        return score, lods, emb
+        return _score_model_candidate(slot, bp, lods, emb, prefab_name=pn), lods, emb
+
+    def _is_live_cab(b_blk: str, b_cab: str) -> bool:
+        if not b_cab:
+            return True
+        ce = cab_entries.get(b_cab.lower())
+        return ce is None or ce[2] == b_blk
 
     def _resolve_model_entry(cname: str, cands: dict, all_cands: dict, ani_map: dict, allow_variant_fallback: bool = True) -> dict | None:
+        all_slot_cands = [
+            (slot, cand)
+            for slot in ("base", "model", "fallback")
+            for cand in cands.get(slot, ())
+        ]
+        live_cands = [item for item in all_slot_cands if _is_live_cab(item[1][1], item[1][2])]
+        pool = live_cands or all_slot_cands
         best_tuple = None
-        for slot in ("base", "model", "fallback"):
-            for cand in cands.get(slot, ()):
-                sc, lods, emb = _score_cand(slot, cand)
-                if best_tuple is None or sc > best_tuple[0]:
-                    best_tuple = (sc, cand, lods, emb)
+        for slot, cand in pool:
+            sc, lods, emb = _score_cand(slot, cand)
+            if best_tuple is None or sc > best_tuple[0]:
+                best_tuple = (sc, cand, lods, emb)
         if best_tuple is None:
             return None
         _, chosen, chosen_lods, emb_meshes = best_tuple
@@ -2622,7 +2665,7 @@ def _build_oz_indexes_from_jsonl(
                             continue
                         if not any(model_hint in mesh_path.lower() for _, mesh_path in olods):
                             continue
-                        score = (len(olods), -op_bp[0], -op_bp[1])
+                        score = (1 if _is_live_cab(op_blk, op_cab) else 0, len(olods), -op_bp[0], -op_bp[1])
                         if alt is None or score > alt[0]:
                             alt = (score, cand, olods)
             if alt is not None:
@@ -4184,12 +4227,13 @@ def validate_and_repair_indexes(
     dirty_ents = False
     dirty_maps = False
 
-    def _fold_anim_into(parent: dict, src: dict) -> bool:
+    def _fold_anim_into(parent: dict, src: dict, include_self_key: bool = True) -> bool:
         changed_a = False
         ablks = list(parent.get("anim_blks") or [])
         ab_set = {_norm_blk_ref(b).lower(): _norm_blk_ref(b) for b in ablks if b}
         ablks = list(ab_set.values())
-        for raw_b in [src.get("prefab_blk", ""), *(src.get("anim_blks") or ())]:
+        blk_sources = ([src.get("prefab_blk", "")] if include_self_key else []) + list(src.get("anim_blks") or ())
+        for raw_b in blk_sources:
             nb = _norm_blk_ref(raw_b)
             if nb and nb.lower() not in ab_set:
                 ab_set[nb.lower()] = nb
@@ -4197,7 +4241,8 @@ def validate_and_repair_indexes(
                 changed_a = True
         akeys = list(parent.get("anim_keys") or [])
         ak_set = set(akeys)
-        for raw_k in [src.get("prefab_key", ""), *(src.get("anim_keys") or ())]:
+        key_sources = ([src.get("prefab_key", "")] if include_self_key else []) + list(src.get("anim_keys") or ())
+        for raw_k in key_sources:
             sk = str(raw_k or "").strip()
             if sk and sk not in ak_set:
                 ak_set.add(sk)
@@ -4299,9 +4344,22 @@ def validate_and_repair_indexes(
                 for dup_c in group:
                     if dup_c != base_c and dup_c.lower().startswith(base_c.lower()):
                         explicit_dups.append((dup_c, base_c))
+        def _is_fb_prefab(rec: dict) -> bool:
+            return str(rec.get("prefab_name") or "").endswith(("_MainCity", "_NPC", "_UI"))
+
         for dup_c, canon_c in explicit_dups:
             if dup_c in chars_dict and canon_c in chars_dict:
-                _fold_anim_into(chars_dict[canon_c], chars_dict[dup_c])
+                canon_rec = chars_dict[canon_c]
+                dup_rec = chars_dict[dup_c]
+                if _is_fb_prefab(canon_rec) and not _is_fb_prefab(dup_rec) and not _is_zero_mesh_rec(dup_rec):
+                    for fld in (
+                        "prefab_blk", "prefab_cab", "prefab_key", "prefab_name",
+                        "extra_cabs", "mesh_blks", "embedded_meshes", "dep_blks", "bundle_hashes",
+                    ):
+                        if fld in dup_rec:
+                            val = dup_rec[fld]
+                            canon_rec[fld] = list(val) if isinstance(val, list) else val
+                _fold_anim_into(canon_rec, dup_rec, include_self_key=False)
                 chars_dict.pop(dup_c, None)
                 repaired["aliases_merged"] += 1
                 report["pruned_keys"].append(f"char_alias:{dup_c}->{canon_c}")
@@ -4502,25 +4560,27 @@ def validate_and_repair_indexes(
                     chosen_lods: list[tuple[str, str]] = []
                     emb_m = int(rec.get("embedded_meshes") or 0)
                     if cand_slots:
+                        all_rcands = [
+                            (slot, cand)
+                            for slot in ("base", "model", "fallback")
+                            for cand in cand_slots.get(slot, ())
+                        ]
+                        live_rcands = [
+                            (slot, cand)
+                            for slot, cand in all_rcands
+                            if not cab_to_blk
+                            or not cand[2]
+                            or cab_to_blk.get(cand[2].lower(), _blk_bn(cand[1])).lower() == _blk_bn(cand[1]).lower()
+                        ]
+                        rpool = live_rcands or all_rcands
                         best = None
-                        for slot in ("base", "model", "fallback"):
-                            for cand in cand_slots.get(slot, ()):
-                                rbp, rblk, rcab, rkey, rpname = cand
-                                clods = lods_by_cab.get((rblk.lower(), rcab.lower()), [])
-                                valid_l = [
-                                    (gn, mp) for gn, mp in clods
-                                    if "hairshadow" not in gn.lower() and "hairshadow" not in mp.lower()
-                                    and not gn.lower().endswith("_lod3") and "_lod3.mesh" not in mp.lower()
-                                ]
-                                non_w = [
-                                    (gn, mp) for gn, mp in valid_l
-                                    if "weapon" not in gn.lower() and "weapon" not in Path(mp).stem.lower()
-                                ]
-                                c_emb = cab_mc.get((rblk.lower(), rcab.lower()), 0) or cab_mc.get((_blk_bn(rblk).lower(), rcab.lower()), 0)
-                                srank = 2 if slot == "base" else (1 if slot == "model" else 0)
-                                sc = (1 if non_w else 0, len(non_w), len(valid_l), 1 if c_emb > 0 else 0, c_emb, srank, -rbp[0], -rbp[1])
-                                if best is None or sc > best[0]:
-                                    best = (sc, cand, clods, c_emb)
+                        for slot, cand in rpool:
+                            rbp, rblk, rcab, rkey, rpname = cand
+                            clods = lods_by_cab.get((rblk.lower(), rcab.lower()), [])
+                            c_emb = cab_mc.get((rblk.lower(), rcab.lower()), 0) or cab_mc.get((_blk_bn(rblk).lower(), rcab.lower()), 0)
+                            sc = _score_model_candidate(slot, rbp, clods, c_emb, prefab_name=rpname)
+                            if best is None or sc > best[0]:
+                                best = (sc, cand, clods, c_emb)
                         if best is not None and (best[2] or best[3] > 0):
                             _, (_rbp, rblk, rcab, rkey, rpname), chosen_lods, emb_m = best
                             nb = _norm_blk_ref(rblk)
@@ -4679,6 +4739,11 @@ def validate_and_repair_indexes(
         nonlocal dirty_chars, dirty_ents
         changed = False
         pb = _norm_blk_ref(rec.get("prefab_blk", ""))
+        pcab_low = str(rec.get("prefab_cab") or "").lower()
+        if cab_to_blk and pcab_low and pcab_low in cab_to_blk:
+            live_bn = cab_to_blk[pcab_low]
+            if live_bn and _blk_bn(pb).lower() != live_bn.lower():
+                pb = _norm_blk_ref(f"Blocks/{live_bn}")
         if pb != rec.get("prefab_blk", ""):
             rec["prefab_blk"] = pb
             changed = True

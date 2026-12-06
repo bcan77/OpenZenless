@@ -11,6 +11,7 @@ import struct
 import threading
 import time
 import zlib
+from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -129,6 +130,8 @@ class GLSubMesh:
     shadow_tint: tuple[float, float, float] = (0.84, 0.80, 0.86)
     spec_color: tuple[float, float, float] = (1.0, 1.0, 1.0)
     emissive_factor: tuple[float, float, float] = (0.0, 0.0, 0.0)
+    metallic: float = 0.0
+    roughness: float = 0.92
     is_face: bool = False
     node_name: str = ""
     mat_name: str = ""
@@ -173,60 +176,23 @@ class GLScene:
     skins: list[tuple[list[int], np.ndarray]] | None = None
 
 
-def _parse_unity_anim_section(lines: list[str], start_idx: int, is_quat: bool) -> tuple[dict[str, tuple[np.ndarray, np.ndarray]], int]:
-    """Parse one Unity YAML curve list (m_RotationCurves / m_EulerCurves / m_PositionCurves / m_ScaleCurves)."""
-    curves: dict[str, tuple[np.ndarray, np.ndarray]] = {}
-    leaf_entries: list[tuple[str, np.ndarray, np.ndarray]] = []
-    leaf_counts: dict[str, int] = {}
-    i = start_idx + 1
-    n = len(lines)
-    base_indent = len(lines[start_idx]) - len(lines[start_idx].lstrip())
-    cur_times: list[float] = []
-    cur_vals: list[tuple[float, ...]] = []
-    cur_time: float | None = None
+_ANIM_CLIP_CACHE: OrderedDict[tuple[str, int, int], UnityAnimClip] = OrderedDict()
+_ANIM_CLIP_CACHE_MAX = 8
 
-    while i < n:
-        ln = lines[i]
-        stripped = ln.strip()
-        if not stripped:
-            i += 1
-            continue
-        indent = len(ln) - len(ln.lstrip())
-        if indent <= base_indent and not stripped.startswith("-"):
-            break
-        if stripped.startswith("- curve:"):
-            cur_times, cur_vals, cur_time = [], [], None
-        elif stripped.startswith("time:"):
-            try:
-                cur_time = float(stripped.split(":", 1)[1].strip())
-            except ValueError:
-                cur_time = None
-        elif stripped.startswith("value:") and cur_time is not None:
-            m = re.findall(r"([xyzw]):\s*([-+0-9.eE]+)", stripped)
-            if m:
-                d = {k: float(v) for k, v in m}
-                cur_times.append(cur_time)
-                if is_quat:
-                    cur_vals.append((d.get("x", 0.0), d.get("y", 0.0), d.get("z", 0.0), d.get("w", 1.0)))
-                else:
-                    cur_vals.append((d.get("x", 0.0), d.get("y", 0.0), d.get("z", 0.0)))
-            cur_time = None
-        elif stripped.startswith("path:"):
-            raw_path = stripped.split(":", 1)[1].strip().strip("'\"")
-            if cur_times:
-                t_arr = np.asarray(cur_times, dtype=np.float32)
-                v_arr = np.asarray(cur_vals, dtype=np.float32)
-                curves[raw_path] = (t_arr, v_arr)
-                leaf = raw_path.rsplit("/", 1)[-1]
-                if leaf:
-                    leaf_counts[leaf] = leaf_counts.get(leaf, 0) + 1
-                    leaf_entries.append((leaf, t_arr, v_arr))
-            cur_times, cur_vals, cur_time = [], [], None
-        i += 1
-    for leaf, t_arr, v_arr in leaf_entries:
-        if leaf_counts.get(leaf, 0) == 1 and leaf not in curves:
-            curves[leaf] = (t_arr, v_arr)
-    return curves, i
+
+def _decimate_curve_lists(
+    times: list[float],
+    vals: list[tuple[float, ...]],
+    max_keys: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    if max_keys > 0 and len(times) > max_keys:
+        step = max(1, len(times) // max_keys)
+        idx = list(range(0, len(times) - 1, step)) + [len(times) - 1]
+        return (
+            np.asarray([times[j] for j in idx], dtype=np.float32),
+            np.asarray([vals[j] for j in idx], dtype=np.float32),
+        )
+    return np.asarray(times, dtype=np.float32), np.asarray(vals, dtype=np.float32)
 
 
 def _unity_euler_deg_to_quat(vals: np.ndarray) -> np.ndarray:
@@ -242,47 +208,150 @@ def _unity_euler_deg_to_quat(vals: np.ndarray) -> np.ndarray:
     return q
 
 
-def load_unity_anim(path: Path) -> UnityAnimClip:
-    """Parse a Unity YAML .anim file exported by AnimeStudio/AssetStudio."""
-    text = path.read_text(encoding="utf-8", errors="ignore")
-    lines = text.splitlines()
+def _parse_unity_anim_stream(path: Path, max_keys_per_curve: int = 1200) -> tuple[
+    str,
+    float,
+    dict[str, tuple[np.ndarray, np.ndarray]],
+    dict[str, tuple[np.ndarray, np.ndarray]],
+    dict[str, tuple[np.ndarray, np.ndarray]],
+    dict[str, tuple[np.ndarray, np.ndarray]],
+]:
+    """Stream-parse a Unity YAML .anim file cleanly without loading huge files into RAM."""
     name = path.stem
     stop_time = 0.0
     rot_curves: dict[str, tuple[np.ndarray, np.ndarray]] = {}
     euler_curves: dict[str, tuple[np.ndarray, np.ndarray]] = {}
     pos_curves: dict[str, tuple[np.ndarray, np.ndarray]] = {}
     scale_curves: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+    sec_maps = {1: rot_curves, 2: euler_curves, 3: pos_curves, 4: scale_curves}
+    leaf_counts: dict[int, dict[str, int]] = {1: {}, 2: {}, 3: {}, 4: {}}
+    leaf_entries: dict[int, list[tuple[str, np.ndarray, np.ndarray]]] = {1: [], 2: [], 3: [], 4: []}
 
-    i = 0
-    n = len(lines)
-    while i < n:
-        s = lines[i].strip()
-        if s.startswith("m_Name:") and name == path.stem:
-            val = s.split(":", 1)[1].strip().strip("'\"")
-            if val:
-                name = val
-        elif s.startswith("m_StopTime:"):
-            try:
-                stop_time = max(stop_time, float(s.split(":", 1)[1].strip()))
-            except ValueError:
-                pass
-        elif s.startswith("m_RotationCurves:"):
-            c, i = _parse_unity_anim_section(lines, i, is_quat=True)
-            rot_curves.update(c)
-            continue
-        elif s.startswith("m_EulerCurves:"):
-            c, i = _parse_unity_anim_section(lines, i, is_quat=False)
-            euler_curves.update(c)
-            continue
-        elif s.startswith("m_PositionCurves:"):
-            c, i = _parse_unity_anim_section(lines, i, is_quat=False)
-            pos_curves.update(c)
-            continue
-        elif s.startswith("m_ScaleCurves:"):
-            c, i = _parse_unity_anim_section(lines, i, is_quat=False)
-            scale_curves.update(c)
-            continue
-        i += 1
+    section = 0  # 0=none, 1=rot, 2=euler, 3=pos, 4=scale
+    sec_indent = 0
+    cur_times: list[float] = []
+    cur_vals: list[tuple[float, ...]] = []
+    cur_time: float | None = None
+
+    with path.open("rb") as f:
+        for raw in f:
+            s = raw.lstrip(b" \t")
+            if not s or s.startswith((b"\r", b"\n")):
+                continue
+            indent = len(raw) - len(s)
+            b0 = s[0]
+
+            if section and indent <= sec_indent and b0 != 45:  # '-'
+                section = 0
+                cur_times, cur_vals, cur_time = [], [], None
+
+            if section == 0:
+                if b0 == 109:  # 'm'
+                    if s.startswith(b"m_Name:") and name == path.stem:
+                        val = s[7:].strip().strip(b"'\"").decode("utf-8", errors="ignore")
+                        if val:
+                            name = val
+                    elif s.startswith(b"m_StopTime:"):
+                        try:
+                            stop_time = max(stop_time, float(s[11:].strip()))
+                        except ValueError:
+                            pass
+                    elif s.startswith(b"m_RotationCurves:"):
+                        section = 0 if b"[]" in s else 1
+                        sec_indent = indent
+                        cur_times, cur_vals, cur_time = [], [], None
+                    elif s.startswith(b"m_EulerCurves:"):
+                        section = 0 if b"[]" in s else 2
+                        sec_indent = indent
+                        cur_times, cur_vals, cur_time = [], [], None
+                    elif s.startswith(b"m_PositionCurves:"):
+                        section = 0 if b"[]" in s else 3
+                        sec_indent = indent
+                        cur_times, cur_vals, cur_time = [], [], None
+                    elif s.startswith(b"m_ScaleCurves:"):
+                        section = 0 if b"[]" in s else 4
+                        sec_indent = indent
+                        cur_times, cur_vals, cur_time = [], [], None
+                continue
+
+            if b0 == 45:
+                if s.startswith(b"- curve:"):
+                    cur_times, cur_vals, cur_time = [], [], None
+                    continue
+                s = s[1:].lstrip(b" \t")
+                if not s:
+                    continue
+                b0 = s[0]
+
+            if b0 == 116 and s.startswith(b"time:"):  # 't'
+                try:
+                    cur_time = float(s[5:])
+                except ValueError:
+                    cur_time = None
+            elif b0 == 118 and cur_time is not None and s.startswith(b"value:"):  # 'v'
+                lb = s.find(b"{")
+                rb = s.rfind(b"}")
+                if lb >= 0 and rb > lb:
+                    x = y = z = 0.0
+                    w = 1.0
+                    parsed_any = False
+                    for kv in s[lb + 1 : rb].split(b","):
+                        if b":" not in kv:
+                            continue
+                        kb, vb = kv.split(b":", 1)
+                        ks = kb.strip()
+                        try:
+                            fv = float(vb)
+                        except ValueError:
+                            continue
+                        parsed_any = True
+                        if ks == b"x":
+                            x = fv
+                        elif ks == b"y":
+                            y = fv
+                        elif ks == b"z":
+                            z = fv
+                        elif ks == b"w":
+                            w = fv
+                    if parsed_any:
+                        cur_times.append(cur_time)
+                        if section == 1:
+                            cur_vals.append((x, y, z, w))
+                        else:
+                            cur_vals.append((x, y, z))
+                cur_time = None
+            elif b0 == 112 and s.startswith(b"path:"):  # 'p'
+                raw_path = s[5:].strip().strip(b"'\"").decode("utf-8", errors="ignore")
+                if cur_times:
+                    t_arr, v_arr = _decimate_curve_lists(cur_times, cur_vals, max_keys_per_curve)
+                    sec_maps[section][raw_path] = (t_arr, v_arr)
+                    leaf = raw_path.rsplit("/", 1)[-1]
+                    if leaf:
+                        lc = leaf_counts[section]
+                        lc[leaf] = lc.get(leaf, 0) + 1
+                        leaf_entries[section].append((leaf, t_arr, v_arr))
+                cur_times, cur_vals, cur_time = [], [], None
+
+    for sec_id, cmap in sec_maps.items():
+        lc = leaf_counts[sec_id]
+        for leaf, t_arr, v_arr in leaf_entries[sec_id]:
+            if lc.get(leaf, 0) == 1 and leaf not in cmap:
+                cmap[leaf] = (t_arr, v_arr)
+    return name, stop_time, rot_curves, euler_curves, pos_curves, scale_curves
+
+
+def load_unity_anim(path: Path) -> UnityAnimClip:
+    """Parse a Unity YAML .anim file exported by AnimeStudio/AssetStudio using streaming I/O."""
+    try:
+        st = path.stat()
+        cache_key = (str(path.resolve()), st.st_mtime_ns, st.st_size)
+    except OSError:
+        cache_key = None
+    if cache_key is not None and cache_key in _ANIM_CLIP_CACHE:
+        _ANIM_CLIP_CACHE.move_to_end(cache_key)
+        return _ANIM_CLIP_CACHE[cache_key]
+
+    name, stop_time, rot_curves, euler_curves, pos_curves, scale_curves = _parse_unity_anim_stream(path)
 
     for k, (t_arr, e_vals) in euler_curves.items():
         if k not in rot_curves and len(e_vals):
@@ -293,7 +362,7 @@ def load_unity_anim(path: Path) -> UnityAnimClip:
         for t_arr, _ in d.values():
             if len(t_arr):
                 max_t = max(max_t, float(t_arr[-1]))
-    return UnityAnimClip(
+    clip = UnityAnimClip(
         name=name,
         path=path,
         duration=max(max_t, 0.001),
@@ -301,6 +370,11 @@ def load_unity_anim(path: Path) -> UnityAnimClip:
         pos_curves=pos_curves,
         scale_curves=scale_curves,
     )
+    if cache_key is not None:
+        _ANIM_CLIP_CACHE[cache_key] = clip
+        while len(_ANIM_CLIP_CACHE) > _ANIM_CLIP_CACHE_MAX:
+            _ANIM_CLIP_CACHE.popitem(last=False)
+    return clip
 
 
 def _eval_vec3_curve(times: np.ndarray, vals: np.ndarray, t: float) -> np.ndarray:
@@ -817,9 +891,9 @@ def load_glb_scene(path: Path) -> GLScene:
                 bi for bi in jb if 0 <= bi < len(bones) and not bones[bi].name.lower().startswith("neutral_bone")
             ]
             fallback_bi = next(
-                (bi for bi in skin_non_neutral if bones[bi].name.lower() in ("bip001 head", "bip002 head", "head")),
+                (bi for bi in skin_non_neutral if bones[bi].name.lower() in ("bip001 head", "bip002 head", "bip003 head", "head")),
                 skin_non_neutral[0] if skin_non_neutral else next(
-                    (bi for bi, b in enumerate(bones) if b.name.lower() in ("bip001 head", "bip002 head", "bip001 pelvis")),
+                    (bi for bi, b in enumerate(bones) if b.name.lower() in ("bip001 head", "bip002 head", "bip003 head", "bip001 pelvis", "bip002 pelvis", "bip003 pelvis")),
                     -1,
                 ),
             )
@@ -954,6 +1028,8 @@ def load_glb_scene(path: Path) -> GLScene:
                 double_sided = False
                 mat_name = ""
                 emissive_factor = (0.0, 0.0, 0.0)
+                metallic = 0.0
+                roughness = 0.92
                 mat_idx = _g(prim, "material")
                 if mat_idx is not None and mat_idx < len(materials):
                     mat = materials[mat_idx]
@@ -972,6 +1048,12 @@ def load_glb_scene(path: Path) -> GLScene:
                         if bcf:
                             color = (float(bcf[0]), float(bcf[1]), float(bcf[2]), float(bcf[3]))
                             has_bcf = True
+                        mf = _g(pbr, "metallicFactor")
+                        if mf is not None:
+                            metallic = max(0.0, min(1.0, float(mf)))
+                        rf = _g(pbr, "roughnessFactor")
+                        if rf is not None:
+                            roughness = max(0.05, min(1.0, float(rf)))
                         bct = _g(pbr, "baseColorTexture")
                         if bct is not None:
                             bct_idx = _g(bct, "index")
@@ -1134,6 +1216,8 @@ def load_glb_scene(path: Path) -> GLScene:
                         shadow_tint=shadow_tint,
                         spec_color=spec_color,
                         emissive_factor=emissive_factor,
+                        metallic=metallic,
+                        roughness=roughness,
                         is_face=is_face,
                         node_name=n_name,
                         mat_name=mat_name,
@@ -1701,6 +1785,8 @@ uniform vec3 u_rim_color;
 uniform vec3 u_shallow_tint;
 uniform vec3 u_shadow_tint;
 uniform vec3 u_spec_color;
+uniform float u_metallic;
+uniform float u_roughness;
 
 uniform vec3 u_key_color;
 uniform float u_key_intensity;
@@ -1808,6 +1894,17 @@ void main() {
         float diff = 0.86 + 0.14 * (dot(Nn, L_flat) * 0.5 + 0.5);
         lit = base.rgb * diff;
     }
+    if (u_metallic > 0.05) {
+        vec3 R = reflect(-V, N);
+        float ry = clamp(R.y * 0.5 + 0.5, 0.0, 1.0);
+        vec3 env_lo = mix(u_ground_color * 0.45, u_sky_color * 0.88, smoothstep(0.32, 0.56, ry));
+        vec3 env_hi = mix(env_lo, mix(u_sky_color, vec3(1.0), 0.35), smoothstep(0.55, 0.95, ry));
+        float shininess = mix(10.0, 72.0, 1.0 - clamp(u_roughness, 0.05, 0.95));
+        float m_spec = pow(max(dot(R, L), 0.0), shininess) * (1.2 - 0.8 * clamp(u_roughness, 0.05, 0.95));
+        float m_fres = pow(1.0 - max(dot(N, V), 0.0), 3.0);
+        vec3 env_col = env_hi * mix(vec3(0.85), base.rgb, 0.72) + u_key_color * m_spec * 0.85 + u_sky_color * m_fres * 0.25;
+        lit = mix(lit, env_col, clamp(u_metallic * 0.78, 0.0, 0.85));
+    }
     lit = clamp(lit + u_emissive, 0.0, 1.0);
     gl_FragColor = vec4(lit, u_alpha_mode == 2 ? base.a : 1.0);
 }
@@ -1889,6 +1986,7 @@ class GLBViewport(QOpenGLWidget):
         self._anim_bip_root: int = -1
         self._anim_bip_xz_offset: tuple[float, float] = (0.0, 0.0)
         self._anim_bip_lock_xz: bool = False
+        self._anim_bip_roots: dict[int, tuple[float, float, float, bool]] = {}
         self._last_anim_worlds: list[np.ndarray] = []
         self._toon_prog: QOpenGLShaderProgram | None = None
         self._u_locs: dict[str, int] = {}
@@ -1937,6 +2035,7 @@ class GLBViewport(QOpenGLWidget):
         self._anim_bip_root = -1
         self._anim_bip_xz_offset = (0.0, 0.0)
         self._anim_bip_lock_xz = False
+        self._anim_bip_roots = {}
         self._last_anim_worlds = []
 
     def set_scene(self, scene: GLScene):
@@ -2011,6 +2110,7 @@ class GLBViewport(QOpenGLWidget):
         self._anim_bip_root = -1
         self._anim_bip_xz_offset = (0.0, 0.0)
         self._anim_bip_lock_xz = False
+        self._anim_bip_roots = {}
         if clip is None:
             self._last_anim_worlds = []
             if self.scene and self._rest_mesh_poses:
@@ -2021,30 +2121,71 @@ class GLBViewport(QOpenGLWidget):
             self._prepare_bone_binding()
             if self.scene and self.scene.bones:
                 bones = self.scene.bones
-                for bi in self._primary_bones:
-                    if re.fullmatch(r"bip\d+", bones[bi].name.lower()):
+                bip_idxs = [
+                    bi for bi in self._primary_bones
+                    if re.fullmatch(r"bip\d+", re.sub(r"\.\d+$", "", bones[bi].name).lower())
+                ]
+                bip_idxs.sort(key=lambda bi: (0 if re.sub(r"\.\d+$", "", bones[bi].name).lower() == "bip001" else 1, bi))
+                if len(bip_idxs) == 1:
+                    bi = bip_idxs[0]
+                    keys = self._bone_keys[bi] if bi < len(self._bone_keys) else (bones[bi].name,)
+                    pc0 = self._lookup_curve(clip.pos_curves, keys)
+                    if pc0 is not None and len(pc0[1]) > 0:
+                        arr = pc0[1]
+                        ry = float(self._u_rest[bi][1, 3]) if bi < len(self._u_rest) else 0.0
+                        y0 = float(arr[0, 1])
+                        if ry > 0.2 and abs(y0) > 20.0 * ry:
+                            self._anim_pos_scale = 0.01
+                            y0 *= 0.01
+                        ps = self._anim_pos_scale
+                        y_off = 0.0
+                        if abs(y0) < 0.05 and ry > 0.35:
+                            self._anim_y_offset_bone = bi
+                            y_off = -ry
+                        elif abs(y0 - ry) > 1.5:
+                            self._anim_y_offset_bone = bi
+                            y_off = float(y0 - ry)
+                        self._anim_y_offset = y_off
+                        self._anim_bip_root = bi
+                        ox = float(-arr[0, 0] * ps)
+                        oz = float(arr[0, 2] * ps)
+                        self._anim_bip_xz_offset = (ox, oz)
+                        xz_pts = arr[:, [0, 2]] * ps
+                        span_xz = float(np.linalg.norm(xz_pts.max(axis=0) - xz_pts.min(axis=0)))
+                        lock_xz = span_xz > 0.65
+                        self._anim_bip_lock_xz = lock_xz
+                        self._anim_bip_roots[bi] = (y_off, ox, oz, lock_xz)
+                elif len(bip_idxs) > 1:
+                    prim_arr = None
+                    prim_ry = 0.0
+                    for bi in bip_idxs:
                         keys = self._bone_keys[bi] if bi < len(self._bone_keys) else (bones[bi].name,)
                         pc0 = self._lookup_curve(clip.pos_curves, keys)
                         if pc0 is not None and len(pc0[1]) > 0:
-                            arr = pc0[1]
-                            ry = float(self._u_rest[bi][1, 3]) if bi < len(self._u_rest) else 0.0
-                            y0 = float(arr[0, 1])
-                            if ry > 0.2 and abs(y0) > 20.0 * ry:
-                                self._anim_pos_scale = 0.01
-                                y0 *= 0.01
-                            ps = self._anim_pos_scale
-                            if abs(y0) < 0.05 and ry > 0.35:
-                                self._anim_y_offset_bone = bi
-                                self._anim_y_offset = -ry
-                            elif abs(y0 - ry) > 1.5:
-                                self._anim_y_offset_bone = bi
-                                self._anim_y_offset = float(y0 - ry)
-                            self._anim_bip_root = bi
-                            self._anim_bip_xz_offset = (float(-arr[0, 0] * ps), float(arr[0, 2] * ps))
-                            xz_pts = arr[:, [0, 2]] * ps
-                            span_xz = float(np.linalg.norm(xz_pts.max(axis=0) - xz_pts.min(axis=0)))
-                            self._anim_bip_lock_xz = span_xz > 0.65
-                        break
+                            prim_arr = pc0[1]
+                            prim_ry = float(self._u_rest[bi][1, 3]) if bi < len(self._u_rest) else 0.0
+                            break
+                    if prim_arr is not None:
+                        y0_p = float(prim_arr[0, 1])
+                        if prim_ry > 0.2 and abs(y0_p) > 20.0 * prim_ry:
+                            self._anim_pos_scale = 0.01
+                        ps = self._anim_pos_scale
+                        shared_ox = float(-prim_arr[0, 0] * ps)
+                        shared_oz = float(prim_arr[0, 2] * ps)
+                        self._anim_bip_xz_offset = (shared_ox, shared_oz)
+                        for bi in bip_idxs:
+                            keys = self._bone_keys[bi] if bi < len(self._bone_keys) else (bones[bi].name,)
+                            pc0 = self._lookup_curve(clip.pos_curves, keys)
+                            if pc0 is not None and len(pc0[1]) > 0:
+                                arr = pc0[1]
+                                ry = float(self._u_rest[bi][1, 3]) if bi < len(self._u_rest) else 0.0
+                                y0 = float(arr[0, 1]) * ps
+                                y_off = 0.0
+                                if abs(y0) < 0.05 and ry > 0.35:
+                                    y_off = -ry
+                                elif abs(y0 - ry) > 1.5:
+                                    y_off = float(y0 - ry)
+                                self._anim_bip_roots[bi] = (y_off, shared_ox, shared_oz, False)
             if self._gpu_skin_supported and not self._gpu_skin_active and self.isValid():
                 self.makeCurrent()
                 self._build_skin_vbos()
@@ -2593,6 +2734,7 @@ class GLBViewport(QOpenGLWidget):
                     "u_is_sky", "u_is_face", "u_toon_enabled", "u_cam_pos", "u_light_dir",
                     "u_toon_smooth", "u_toon_spec", "u_rim_glow", "u_rim_color",
                     "u_shallow_tint", "u_shadow_tint", "u_spec_color",
+                    "u_metallic", "u_roughness",
                     "u_key_color", "u_key_intensity", "u_preset_shallow", "u_preset_shadow",
                     "u_term_tint", "u_sky_color", "u_ground_color", "u_preset_rim_color",
                     "u_preset_rim_strength", "u_cel_threshold", "u_cel_smooth_scale",
@@ -3001,6 +3143,7 @@ class GLBViewport(QOpenGLWidget):
                 toon_key = (
                     sm.toon_smoothness, sm.toon_specular, sm.rim_glow,
                     sm.rim_color, sm.shallow_tint, sm.shadow_tint, sm.spec_color,
+                    sm.metallic, sm.roughness,
                 )
                 if last_u.get("toon") != toon_key:
                     if ul.get("u_toon_smooth", -1) >= 0:
@@ -3017,6 +3160,10 @@ class GLBViewport(QOpenGLWidget):
                         gl.glUniform3f(ul["u_shadow_tint"], float(sm.shadow_tint[0]), float(sm.shadow_tint[1]), float(sm.shadow_tint[2]))
                     if ul.get("u_spec_color", -1) >= 0:
                         gl.glUniform3f(ul["u_spec_color"], float(sm.spec_color[0]), float(sm.spec_color[1]), float(sm.spec_color[2]))
+                    if ul.get("u_metallic", -1) >= 0:
+                        gl.glUniform1f(ul["u_metallic"], float(sm.metallic))
+                    if ul.get("u_roughness", -1) >= 0:
+                        gl.glUniform1f(ul["u_roughness"], float(sm.roughness))
                     last_u["toon"] = toon_key
             else:
                 gl.glColor4f(*col)
@@ -3151,28 +3298,48 @@ class GLBViewport(QOpenGLWidget):
         self._bone_keys = []
         self._root_of = []
         self._root_scale = {}
+        bip_prefixes = {
+            m.group(0).lower()
+            for b in bones
+            if (m := re.fullmatch(r"bip\d+", re.sub(r"\.\d+$", "", b.name), re.I))
+        }
+        allow_bip_canon = len(bip_prefixes) <= 1
+        crc_prefixes = ("", "Bone_Root/", "Root/", "Root/Bone_Root/")
         for i, b in enumerate(bones):
             p = b.name if b.parent < 0 else f"{paths[b.parent]}/{b.name}"
             paths.append(p)
             parts = p.split("/")
             keys: list[str] = []
-            # Most-specific multi-segment paths first, then CRC32 hashes, leaf, and normalized fallbacks
-            for k in range(len(parts) - 1):
-                keys.append("/".join(parts[k:]))
+            # Most-specific multi-segment paths first, then CRC32 hashes (with ZZZ Bone_Root/ prefixes), leaf, and normalized fallbacks
             for k in range(len(parts)):
-                keys.append(f"path_{zlib.crc32('/'.join(parts[k:]).encode('utf-8'))}")
+                sub = "/".join(parts[k:])
+                if len(parts) - k >= 2:
+                    keys.append(sub)
+                keys.append(f"Bone_Root/{sub}")
+            for k in range(len(parts)):
+                sub = "/".join(parts[k:])
+                sub_clean = re.sub(r"\.\d+(?=/|$)", "", sub)
+                sub_list = (sub, sub_clean) if sub_clean != sub else (sub,)
+                for sp in sub_list:
+                    for pf in crc_prefixes:
+                        keys.append(f"path_{zlib.crc32((pf + sp).encode('utf-8'))}")
             keys.append(b.name)
             clean_leaf = re.sub(r"\.\d+$", "", b.name)
             if clean_leaf != b.name:
                 keys.append(clean_leaf)
-            canon_leaf = re.sub(r"\bbip\d+\b", "Bip001", clean_leaf, flags=re.I)
-            if canon_leaf != clean_leaf and canon_leaf != b.name:
-                keys.append(canon_leaf)
-            for k in range(len(parts)):
-                sub_p = re.sub(r"\.\d+(?=/|$)", "", "/".join(parts[k:]))
-                canon_p = re.sub(r"\bbip\d+\b", "Bip001", sub_p, flags=re.I)
-                if canon_p != "/".join(parts[k:]):
-                    keys.append(f"path_{zlib.crc32(canon_p.encode('utf-8'))}")
+            if allow_bip_canon:
+                canon_leaf = re.sub(r"\bbip\d+\b", "Bip001", clean_leaf, flags=re.I)
+                if canon_leaf != clean_leaf and canon_leaf != b.name:
+                    keys.append(canon_leaf)
+                for k in range(len(parts)):
+                    sub_p = re.sub(r"\.\d+(?=/|$)", "", "/".join(parts[k:]))
+                    canon_p = re.sub(r"\bbip\d+\b", "Bip001", sub_p, flags=re.I)
+                    if canon_p != "/".join(parts[k:]):
+                        for pf in crc_prefixes:
+                            keys.append(f"path_{zlib.crc32((pf + canon_p).encode('utf-8'))}")
+                        if len(parts) - k >= 2:
+                            keys.append(canon_p)
+                        keys.append(f"Bone_Root/{canon_p}")
             self._bone_keys.append(tuple(dict.fromkeys(keys)))
             if b.parent < 0:
                 self._root_of.append(i)
@@ -3588,10 +3755,17 @@ class GLBViewport(QOpenGLWidget):
                 continue
             if pc is not None:
                 p = _eval_vec3_curve(*pc, t) * ps
-                bl = b.name.lower()
+                bl = re.sub(r"\.\d+$", "", b.name).lower()
                 if bl in ("bone_root", "root"):
                     y_val = float(p[1]) - (self._anim_y_offset if i == self._anim_y_offset_bone else 0.0)
                     pos = np.array([0.0, y_val, 0.0], dtype=np.float32)
+                elif i in self._anim_bip_roots:
+                    by_off, box, boz, block_xz = self._anim_bip_roots[i]
+                    y_val = float(p[1]) - by_off
+                    if block_xz:
+                        pos = np.array([0.0, y_val, 0.0], dtype=np.float32)
+                    else:
+                        pos = np.array([float(-p[0]) - box, y_val, float(p[2]) - boz], dtype=np.float32)
                 elif i == self._anim_bip_root or bool(re.fullmatch(r"bip\d+", bl)):
                     y_val = float(p[1]) - (self._anim_y_offset if i == self._anim_y_offset_bone else 0.0)
                     if self._anim_bip_lock_xz:
@@ -4259,7 +4433,7 @@ class NativeViewerWidget(QWidget):
                     parent = monsters_node
                 elif any(c in npc_ci for c in cands) or name.startswith("NPC_"):
                     parent = npcs_node
-                elif any(c in weapon_ci for c in cands) or name.startswith(("Weapon_", "Device_", "Item_", "Destruction_")):
+                elif any(c in weapon_ci for c in cands) or name.startswith(("Weapon_", "Device_", "Item_", "Destruction_")) or ("weapon" in nlow and name.startswith("Avatar_")):
                     parent = weapons_node
                 elif any(c in char_ci for c in cands) or name.startswith("Avatar_") or glb.parent.name.startswith("Avatar_"):
                     parent = chars_node
@@ -4267,7 +4441,12 @@ class NativeViewerWidget(QWidget):
                     parent = maps_node
                 else:
                     parent = other_node
-                disp_label = _cat.wengine_display_name(name) if name.startswith("Weapon_") else name
+                if name.startswith("Weapon_"):
+                    disp_label = _cat.wengine_display_name(name)
+                elif "weapon" in nlow and name.startswith("Avatar_"):
+                    disp_label = _cat.display_name(name)
+                else:
+                    disp_label = name
                 it = QTreeWidgetItem(parent, [disp_label])
                 it.setData(0, Qt.UserRole, str(glb))
                 it.setToolTip(0, f"{name} — {glb}")

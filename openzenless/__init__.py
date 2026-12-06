@@ -1,7 +1,7 @@
 """OpenZenless — OpenIV-style ZZZ proprietary file viewer & batch exporter."""
 from __future__ import annotations
 
-__version__ = "1.0.5"
+__version__ = "1.1.0"
 
 from . import config
 config.configure_gpu_env()

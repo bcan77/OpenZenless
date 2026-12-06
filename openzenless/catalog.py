@@ -649,7 +649,7 @@ def find_family_roots(index: dict[str, dict], bases: dict[str, str] | None = Non
 
 
 def apply_variant_animations(index: dict[str, dict]) -> dict[str, dict]:
-    """Return ``index`` where skin/outfit variants inherit their base character's clips."""
+    """Return ``index`` where skin/outfit variants inherit or merge their base character's clips."""
     bases = find_variant_bases(index.keys())
     fam = find_family_roots(index, bases)
     for vid, fmeta in fam.items():
@@ -661,12 +661,26 @@ def apply_variant_animations(index: dict[str, dict]) -> dict[str, dict]:
         v, b = index.get(vid), index.get(bid)
         if not isinstance(v, dict) or not isinstance(b, dict):
             continue
-        if v.get("anim_blks") or v.get("anim_keys"):
+        b_blks = list(b.get("anim_blks") or [])
+        b_keys = list(b.get("anim_keys") or [])
+        if not (b_blks or b_keys):
             continue
-        if not (b.get("anim_blks") or b.get("anim_keys")):
+        v_blks = list(v.get("anim_blks") or [])
+        v_keys = list(v.get("anim_keys") or [])
+        if v_blks or v_keys:
+            if not (len(v_keys) < 15 and len(b_keys) > len(v_keys)):
+                continue
+            merged_blks = list(dict.fromkeys([*v_blks, *b_blks]))
+            merged_keys = list(dict.fromkeys([*v_keys, *b_keys]))
+            if len(merged_keys) <= len(v_keys) and len(merged_blks) <= len(v_blks):
+                continue
+            v["anim_blks"] = merged_blks
+            v["anim_keys"] = merged_keys
+            v["anim_count"] = len(merged_keys)
+            v["anim_inherited_from"] = bid
             continue
-        v["anim_blks"] = list(b.get("anim_blks") or [])
-        v["anim_keys"] = list(b.get("anim_keys") or [])
+        v["anim_blks"] = b_blks
+        v["anim_keys"] = b_keys
         v["anim_inherited_from"] = bid
     return index
 

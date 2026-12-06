@@ -2964,6 +2964,12 @@ def launch_gui(root_path: Path):
                 if wmeta:
                     out.update(wmeta)
                     out["url"] = wmeta.get("icon_url") or ""
+                elif r.get("category_src") == "characters":
+                    base_cid = (r.get("info") or {}).get("base") or r.get("id", "")
+                    cmeta = self.portrait_catalog.lookup_character(base_cid)
+                    if cmeta:
+                        out.update(cmeta)
+                        out["url"] = cmeta.get("circle_url") or cmeta.get("portrait_url") or ""
                 elif r.get("kind_key") == "accessory":
                     out["accent"] = "#ec4899"
             return out
@@ -3050,11 +3056,16 @@ def launch_gui(root_path: Path):
             self.basic_cats.clear()
             oz_chars = load_oz_character_index()
             char_fams = catalog.build_character_tree(oz_chars, include_bangboo=False) if oz_chars else []
+            char_cls = catalog.classify_characters(oz_chars) if oz_chars else {}
+            n_char_weapons = sum(
+                1 for info in char_cls.values()
+                if info.get("kind") == "attachment" and "weapon" in info["id"].lower()
+            )
             n_chars = len(char_fams) if char_fams else len(self.char_blocks)
             n_bangboo = len(catalog.classify_bangboo(oz_chars)) if oz_chars else 0
             n_monsters = len((self.entities_index.get("monsters") or {}))
             n_npcs = len((self.entities_index.get("npcs") or {}))
-            n_weapons = len((self.entities_index.get("weapons") or {})) + len((self.entities_index.get("props") or {}))
+            n_weapons = len((self.entities_index.get("weapons") or {})) + len((self.entities_index.get("props") or {})) + n_char_weapons
             n_spine = len((self.media_index.get("spine") or {}))
             n_sprites = len((self.media_index.get("ui_sprites") or {}))
             n_clean_tex = sum(1 for k in self.texture_sections if catalog.is_texture_section(k))
@@ -3378,9 +3389,10 @@ def launch_gui(root_path: Path):
 
             elif cat == "weapons":
                 for label, key in (
-                    ("W-Engines & Proxy Accessories (default)", "gear"),
+                    ("W-Engines, Weapons & Accessories (default)", "gear"),
                     ("All W-Engines & Props", "all"),
                     ("W-Engines", "wengine"),
+                    ("Character Weapons", "char_weapon"),
                     ("Proxy Accessories (Belle / Wise)", "accessory"),
                     ("Items", "item"),
                     ("Devices & Interactables", "device"),
@@ -3417,6 +3429,41 @@ def launch_gui(root_path: Path):
                         "info": info,
                         "search_extra": s_extra,
                     })
+                oz_chars = load_oz_character_index()
+                if oz_chars:
+                    char_cls = catalog.classify_characters(oz_chars)
+                    for cid, cinfo in sorted(char_cls.items(), key=lambda kv: kv[1]["display"].lower()):
+                        if cinfo.get("kind") != "attachment" or "weapon" not in cid.lower():
+                            continue
+                        ce = oz_chars.get(cid) or {}
+                        cblks = [b for b in [ce.get("prefab_blk", ""), *(ce.get("mesh_blks") or [])] if b]
+                        has_glb = catalog.find_exported_glb(cid, glb_roots) is not None
+                        owner_lbl = cinfo.get("family_display") or ""
+                        st_parts = ["Character Weapon"]
+                        if owner_lbl:
+                            st_parts.append(owner_lbl)
+                        st_parts.append(f"{len(cblks)} .blk")
+                        if has_glb:
+                            st_parts.append("GLB Ready")
+                        base_id = cinfo.get("base") or cid
+                        s_extra = f"character weapon {owner_lbl.lower()} {catalog.char_full_name(base_id).lower()} {cid.lower()}".strip()
+                        grouped.setdefault("Character Weapons", []).append({
+                            "cat": "weapons",
+                            "name": cinfo["display"],
+                            "status": " • ".join(st_parts),
+                            "id": cid,
+                            "blocks": cblks,
+                            "kind_key": "char_weapon",
+                            "category_src": "characters",
+                            "info": {
+                                **cinfo,
+                                "kind": "char_weapon",
+                                "group_label": "Character Weapons",
+                                "wengine_owner": owner_lbl,
+                                "category_src": "characters",
+                            },
+                            "search_extra": s_extra,
+                        })
                 for glabel, children in grouped.items():
                     kinds = sorted({c["kind_key"] for c in children})
                     items.append({
@@ -3695,7 +3742,7 @@ def launch_gui(root_path: Path):
                 if kf == "animated":
                     return int(r.get("anim_count") or 0) > 0
                 if kf == "gear":
-                    return bool(r.get("sub_kinds", {r.get("kind_key")}) & {"wengine", "accessory"})
+                    return bool(r.get("sub_kinds", {r.get("kind_key")}) & {"wengine", "char_weapon", "accessory"})
                 if kf == "curated2d":
                     return bool(r.get("sub_kinds", {r.get("kind_key")}) & {"sprite_pack", "spine", "tex_clean"})
                 if kf == "tex_all":
@@ -3728,7 +3775,7 @@ def launch_gui(root_path: Path):
                     ch_list = [c for c in ch_list if c.get("kind_key") == kf]
                 auto_expand = (bool(parent_r.get("is_folder")) and not parent_r.get("is_group_container")) and (
                     len(ch_list) <= 45
-                    or kf in ("sprite_pack", "wengine", "accessory", "item", "device", "destruction")
+                    or kf in ("sprite_pack", "wengine", "char_weapon", "accessory", "item", "device", "destruction")
                 )
                 if not q:
                     return ch_list, auto_expand
@@ -3899,7 +3946,10 @@ def launch_gui(root_path: Path):
                     req_chk_blks = collect_entry_required_blks(oz_rec, include_anims=True, include_deps=True)
             elif cat in ("monsters", "npcs", "weapons") and not is_folder:
                 src_k = r.get("category_src") if cat == "weapons" else cat
-                oz_rec = (self.entities_index.get(src_k or cat) or {}).get(r["id"])
+                if src_k == "characters":
+                    oz_rec = load_oz_character_index().get(r["id"])
+                else:
+                    oz_rec = (self.entities_index.get(src_k or cat) or {}).get(r["id"])
                 if isinstance(oz_rec, dict):
                     req_chk_blks = collect_entry_required_blks(oz_rec, include_anims=True, include_deps=True)
             elif cat == "maps" and not is_folder:
@@ -3950,6 +4000,7 @@ def launch_gui(root_path: Path):
                 raw_kind = str(info.get("kind") or cat)
                 kind_lbl = {
                     "wengine": "W-Engine",
+                    "char_weapon": "Character Weapon",
                     "accessory": "Proxy Accessory",
                     "item": "Item",
                     "device": "Device",
@@ -4056,7 +4107,11 @@ def launch_gui(root_path: Path):
                 "bangboo": cfg.FINAL_ROOT / "Exports" / r["id"],
                 "monsters": cfg.FINAL_ROOT / "Exports" / "Monsters" / r["id"],
                 "npcs": cfg.FINAL_ROOT / "Exports" / "NPCs" / r["id"],
-                "weapons": cfg.FINAL_ROOT / "Exports" / ("Weapons" if r.get("category_src") == "weapons" else "Props") / r["id"],
+                "weapons": (
+                    cfg.FINAL_ROOT / "Characters" / r["id"]
+                    if r.get("category_src") == "characters"
+                    else cfg.FINAL_ROOT / "Exports" / ("Weapons" if r.get("category_src") == "weapons" else "Props") / r["id"]
+                ),
             }.get(cat)
             glb_ready = None
             if (not is_folder) and cat in ("characters", "bangboo", "monsters", "npcs", "weapons", "maps"):

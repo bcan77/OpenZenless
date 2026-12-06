@@ -1002,6 +1002,47 @@ def ensure_required_blks(
     return all_paths
 
 
+def _find_sibling_weapon_entry(
+    matched_name: str,
+    all_entries: dict[str, dict],
+) -> tuple[str, dict] | None:
+    """Resolve an agent/skin's sibling `*_Weapon` entry when the base prefab lacks its weapon."""
+    if not matched_name or not all_entries or "weapon" in matched_name.lower():
+        return None
+    by_low = {k.lower(): (k, v) for k, v in all_entries.items() if isinstance(v, dict)}
+    cands = [f"{matched_name.lower()}_weapon", f"{matched_name.lower()}weapon"]
+    for ck in cands:
+        hit = by_low.get(ck)
+        if hit and (hit[1].get("prefab_blk") or hit[1].get("prefab_cab")):
+            return hit
+    from . import catalog
+
+    base_id = catalog.find_variant_bases(all_entries.keys()).get(matched_name)
+    if base_id:
+        for ck in (f"{base_id.lower()}_weapon", f"{base_id.lower()}weapon"):
+            hit = by_low.get(ck)
+            if hit and (hit[1].get("prefab_blk") or hit[1].get("prefab_cab")):
+                return hit
+    return None
+
+
+def _models_contain_weapon(model_paths: list[Path]) -> bool:
+    """Return True if any staged FBX/OBJ contains non-LOD3 weapon geometry."""
+    for mp in model_paths:
+        sl = mp.stem.lower()
+        if "weapon" in sl and not sl.endswith("_lod3"):
+            return True
+        if mp.suffix.lower() == ".fbx":
+            try:
+                raw = mp.read_bytes()
+            except OSError:
+                continue
+            for m in re.finditer(rb"([A-Za-z0-9_]*[Ww]eapon[A-Za-z0-9_]*)\x00\x01Geometry", raw):
+                if not m.group(1).lower().endswith(b"_lod3"):
+                    return True
+    return False
+
+
 def _export_oz_entry(
     matched_name: str,
     entry: dict,
@@ -1069,16 +1110,17 @@ def _export_oz_entry(
                 best = (score, key, cand)
         return (best[1], best[2]) if best is not None else None
 
-    def _export_prefab(cand_entry: dict) -> int:
+    def _export_prefab(cand_entry: dict, target_dir: Path | None = None, entry_label: str = "") -> int:
         prefab_path = cfg.resolve_blk_path(root, cand_entry.get("prefab_blk", ""))
         if prefab_path is None:
             return 1
         extra_cabs_str = ",".join(cand_entry.get("extra_cabs") or [])
         prefab_cab = cand_entry.get("prefab_cab", "")
         prefab_key = cand_entry.get("prefab_key", "")
+        lbl = entry_label or matched_name
         _emit(
             log_cb,
-            f"Exporting {matched_name} ({prefab_path.name}, cab={prefab_cab}, "
+            f"Exporting {lbl} ({prefab_path.name}, cab={prefab_cab}, "
             f"+{len(cand_entry.get('extra_cabs') or [])} SeparateMesh CABs) -> {dest}",
         )
         hash_file: Path | None = None
@@ -1089,7 +1131,7 @@ def _export_oz_entry(
                     hash_file = Path(hf.name)
             types_list = ["GameObject"] + (["Shader"] if export_shaders else [])
             return export_blk_asset_types(
-                prefab_path, stage_dir,
+                prefab_path, target_dir or stage_dir,
                 types=types_list,
                 export_mode="Convert",
                 log_cb=log_cb,
@@ -1186,6 +1228,32 @@ def _export_oz_entry(
             return last_rc or 2
         if chosen_name != matched_name:
             _emit(log_cb, f"Using fallback prefab {chosen_name} for {matched_name}.")
+
+        if not entity_category and use_cabmap and not _models_contain_weapon(model_outputs):
+            sib_wpn = _find_sibling_weapon_entry(matched_name, all_entries)
+            if sib_wpn is not None:
+                wpn_id, wpn_entry = sib_wpn
+                wpn_req = collect_entry_required_blks(wpn_entry, include_anims=False, include_deps=True)
+                wpn_ph = [wpn_entry["prefab_key"]] if wpn_entry.get("prefab_key") else []
+                wpn_bh = list(wpn_entry.get("bundle_hashes") or ())
+                if wpn_req or wpn_ph or wpn_bh:
+                    ensure_required_blks(
+                        root,
+                        wpn_req,
+                        path_hashes=wpn_ph,
+                        bundle_hashes=wpn_bh,
+                        include_deps=True,
+                        log_cb=log_cb,
+                        label=wpn_id,
+                        sync_index=False,
+                    )
+                wpn_stage = stage_dir / "_weapon_attach"
+                wpn_stage.mkdir(parents=True, exist_ok=True)
+                rc_wpn = _export_prefab(wpn_entry, target_dir=wpn_stage, entry_label=wpn_id)
+                if rc_wpn == 0:
+                    _emit(log_cb, f"Attached sibling weapon prefab {wpn_id} -> {matched_name}")
+                else:
+                    _emit(log_cb, f"WARNING: sibling weapon attach {wpn_id} returned rc={rc_wpn}")
 
         # Export AnimationClips first so Blender conversion can bake them into Actions & NLA tracks
         anim_entry = entry if (entry.get("anim_blks") or []) else chosen_entry

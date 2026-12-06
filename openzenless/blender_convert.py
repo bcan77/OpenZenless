@@ -9,6 +9,7 @@ import zlib as _zlib
 from pathlib import Path as _Path
 
 import bpy
+import numpy as _np
 from mathutils import Quaternion as _Quat, Vector as _Vec
 
 
@@ -287,6 +288,14 @@ if _is_char_dir:
             _inv_mw = _master_arm.matrix_world.inverted()
             for _sa in _sec_arms:
                 _to_master = _inv_mw @ _sa.matrix_world
+                _sa_parent_bone = None
+                for _cand_nm in (
+                    _re.sub(r'\.[0-9]+$', '', _sa.name),
+                    _re.sub(r'\.[0-9]+$', '', _sa.parent.name) if _sa.parent else '',
+                ):
+                    if _cand_nm and _cand_nm in _ebones:
+                        _sa_parent_bone = _cand_nm
+                        break
                 _pending = []
                 for _sb in _sa.data.bones:
                     _clean = _re.sub(r'\.[0-9]+$', '', _sb.name)
@@ -297,7 +306,7 @@ if _is_char_dir:
                         if (_eb.tail - _eb.head).length < 1e-5:
                             _eb.tail = _eb.head + _Vec((0.0, 0.01, 0.0))
                         _eb.matrix = _to_master @ _sb.matrix_local
-                        _p_clean = _re.sub(r'\.[0-9]+$', '', _sb.parent.name) if _sb.parent else None
+                        _p_clean = _re.sub(r'\.[0-9]+$', '', _sb.parent.name) if _sb.parent else _sa_parent_bone
                         _pending.append((_eb.name, _p_clean))
                 for _bname, _pname in _pending:
                     if _pname and _pname in _ebones:
@@ -343,11 +352,11 @@ if _is_char_dir:
                     _ml = _mo.name.lower()
                     _fbone = None
                     if any(k in _ml for k in ('face', 'head', 'hair', 'eye', 'teeth', 'mouth', 'brow', 'lash')):
-                        _fbone = next((_bn for _bn in ('Bip001 Head', 'Bip002 Head', 'Head') if _bn in _master_bone_names), None)
+                        _fbone = next((_bn for _bn in ('Bip001 Head', 'Bip002 Head', 'Bip003 Head', 'Head') if _bn in _master_bone_names), None)
                     if not _fbone and _vg_totals:
                         _fbone = _valid_vg_map[max(_vg_totals, key=_vg_totals.get)].name
                     if not _fbone:
-                        _fbone = next((_bn for _bn in ('Bip001 Pelvis', 'Bip001 Spine2', 'Bip001') if _bn in _master_bone_names), None)
+                        _fbone = next((_bn for _bn in ('Bip001 Pelvis', 'Bip002 Pelvis', 'Bip003 Pelvis', 'Bip001 Spine2', 'Bip002 Spine2', 'Bip003 Spine2', 'Bip001', 'Bip002', 'Bip003') if _bn in _master_bone_names), None)
                     if not _fbone and _master_arm.data.bones:
                         _fbone = _master_arm.data.bones[0].name
                     if _fbone:
@@ -376,7 +385,7 @@ if _is_char_dir:
             _nl = _mo.name.lower()
             _bound = False
             if any(k in _nl for k in ('weapon', 'sword', 'blade', 'gun', 'hammer', 'staff', 'bow')):
-                _wbone = next((_bn for _bn in ('Weapon_R', 'Weapon_L', 'Bip001 Prop1', 'Bip001 R Hand', 'Bip001 L Hand') if _bn in _master_bone_names), None)
+                _wbone = next((_bn for _bn in ('Weapon_R', 'Weapon_L', 'Bip001 Prop1', 'Bip002 Prop1', 'Bip003 Prop1', 'Bip001 R Hand', 'Bip002 R Hand', 'Bip003 R Hand', 'Bip001 L Hand', 'Bip002 L Hand', 'Bip003 L Hand') if _bn in _master_bone_names), None)
                 if _wbone:
                     _vg = _mo.vertex_groups.new(name=_wbone)
                     _vg.add(list(range(len(_mo.data.vertices))), 1.0, 'REPLACE')
@@ -399,7 +408,7 @@ if _is_char_dir:
                 except Exception:
                     pass
             if not _bound:
-                _fbone = next((_bn for _bn in ('Bip001 Head', 'Bip001 Spine2', 'Bip001 Pelvis', 'Bip001') if _bn in _master_bone_names), None)
+                _fbone = next((_bn for _bn in ('Bip001 Head', 'Bip002 Head', 'Bip003 Head', 'Bip001 Spine2', 'Bip002 Spine2', 'Bip003 Spine2', 'Bip001 Pelvis', 'Bip002 Pelvis', 'Bip003 Pelvis', 'Bip001', 'Bip002', 'Bip003') if _bn in _master_bone_names), None)
                 if not _fbone and _master_arm.data.bones:
                     _fbone = _master_arm.data.bones[0].name
                 if _fbone:
@@ -500,12 +509,29 @@ for _mp in _all_mat_jsons:
             _is_blend = True
         else:
             _is_blend = _raw_blend or _is_trans_sh or ('water' in _sh)
+        _metallic = float(_fl.get('_Metallic', 0.0))
+        _smoothness = float(_fl.get('_Smoothness', 0.5))
+        _has_metal_map = False
+        _blinds_tex = ''
+        if isinstance(_tenv, dict):
+            _mg_entry = _tenv.get('_MetallicGlossMap')
+            _mt_mg = (_mg_entry.get('m_Texture') or {}) if isinstance(_mg_entry, dict) else {}
+            if isinstance(_mt_mg, dict) and (_mt_mg.get('Name') or '').strip() and not _mt_mg.get('IsNull', False):
+                _has_metal_map = True
+            _bl_entry = _tenv.get('_BlindsTex')
+            _mt_bl = (_bl_entry.get('m_Texture') or {}) if isinstance(_bl_entry, dict) else {}
+            if isinstance(_mt_bl, dict) and (_mt_bl.get('Name') or '').strip() and not _mt_bl.get('IsNull', False):
+                _blinds_tex = (_mt_bl.get('Name') or '').strip().lower()
         _meta_rec = {
             'shader': _sh,
             'alpha_clip': _raw_clip,
             'cutoff': _cutoff,
             'blend': _is_blend,
             'double_sided': float(_fl.get('_Cull', 2.0)) < 0.5,
+            'metallic': _metallic,
+            'smoothness': _smoothness,
+            'has_metallic_map': _has_metal_map,
+            'blinds_tex': _blinds_tex,
         }
         for _mk in _mkeys:
             _mat_meta_json.setdefault(_mk, _meta_rec)
@@ -687,6 +713,92 @@ def _wire_alpha_clip(nt, src_sock, bsdf, cutoff):
     nt.links.new(src_sock, math_nd.inputs[0])
     nt.links.new(math_nd.outputs[0], bsdf.inputs['Alpha'])
 
+
+_lit_interior_img_cache = {}
+_glass_alpha_img_cache = {}
+
+
+def _make_lit_interior_img(src_img, blinds_stem=''):
+    """Composite dark raw Lit_Interior room atlas with a daytime window-sky glass reflection veil."""
+    if src_img is None:
+        return src_img
+    _w, _h = int(src_img.size[0]), int(src_img.size[1])
+    if _w <= 0 or _h <= 0:
+        return src_img
+    _ckey = (src_img.as_pointer(), blinds_stem or '')
+    if _ckey in _lit_interior_img_cache:
+        return _lit_interior_img_cache[_ckey]
+    try:
+        _arr = _np.empty(_w * _h * 4, dtype=_np.float32)
+        src_img.pixels.foreach_get(_arr)
+        _arr = _arr.reshape(-1, 4)
+    except Exception:
+        _lit_interior_img_cache[_ckey] = src_img
+        return src_img
+    if float(_arr[:, :3].mean()) >= 0.32:
+        _lit_interior_img_cache[_ckey] = src_img
+        return src_img
+    _glass_tint = _np.array([120.0 / 255.0, 134.0 / 255.0, 145.0 / 255.0], dtype=_np.float32)
+    _bp = _png_by_stem.get(blinds_stem) if blinds_stem else None
+    if _bp and os.path.isfile(_bp):
+        _existed = any(getattr(_im, 'filepath', '') == _bp for _im in bpy.data.images)
+        _bi = None
+        try:
+            _bi = bpy.data.images.load(_bp, check_existing=True)
+            _bw, _bh = int(_bi.size[0]), int(_bi.size[1])
+            if _bw > 0 and _bh > 0:
+                _barr = _np.empty(_bw * _bh * 4, dtype=_np.float32)
+                _bi.pixels.foreach_get(_barr)
+                _barr = _barr.reshape(-1, 4)
+                _glass_tint = _np.clip(_barr[:, :3].mean(axis=0), 0.0, 1.0).astype(_np.float32)
+        except Exception:
+            pass
+        finally:
+            if _bi is not None and not _existed and _bi.users == 0:
+                try:
+                    bpy.data.images.remove(_bi, do_unlink=True)
+                except Exception:
+                    pass
+    _rgb = _np.clip(_arr[:, :3], 0.0, 1.0)
+    _room_lift = _np.clip(_np.power(_rgb, 0.72) * 1.15, 0.0, 1.0)
+    _comp = _np.clip(_room_lift * 0.52 + _glass_tint * 0.48, 0.0, 1.0)
+    _out = _np.ones_like(_arr, dtype=_np.float32)
+    _out[:, :3] = _comp
+    _new_img = bpy.data.images.new(name=f'{src_img.name}_dayglass', width=_w, height=_h, alpha=True)
+    _new_img.colorspace_settings.name = 'sRGB'
+    _new_img.file_format = 'PNG'
+    _new_img.pixels.foreach_set(_out.ravel())
+    _new_img.pack()
+    _lit_interior_img_cache[_ckey] = _new_img
+    return _new_img
+
+
+def _make_glass_alpha_img(src_img, alpha_val=0.28):
+    """Replace an all-zero alpha channel on transparent glass textures with uniform translucency."""
+    if src_img is None:
+        return src_img
+    _w, _h = int(src_img.size[0]), int(src_img.size[1])
+    if _w <= 0 or _h <= 0:
+        return src_img
+    _ckey = (src_img.as_pointer(), round(float(alpha_val), 3))
+    if _ckey in _glass_alpha_img_cache:
+        return _glass_alpha_img_cache[_ckey]
+    try:
+        _arr = _np.empty(_w * _h * 4, dtype=_np.float32)
+        src_img.pixels.foreach_get(_arr)
+        _arr = _arr.reshape(-1, 4).copy()
+    except Exception:
+        _glass_alpha_img_cache[_ckey] = src_img
+        return src_img
+    _arr[:, 3] = float(alpha_val)
+    _new_img = bpy.data.images.new(name=f'{src_img.name}_glass', width=_w, height=_h, alpha=True)
+    _new_img.colorspace_settings.name = 'sRGB'
+    _new_img.file_format = 'PNG'
+    _new_img.pixels.foreach_set(_arr.ravel())
+    _new_img.pack()
+    _glass_alpha_img_cache[_ckey] = _new_img
+    return _new_img
+
 for mat in bpy.data.materials:
     if not _mat_nodes_ok(mat):
         continue
@@ -723,6 +835,13 @@ for mat in bpy.data.materials:
                             mat.alpha_threshold = _gm['cutoff']
                         mat.use_backface_culling = False
                     elif _gm['blend'] and _min_a < 0.98:
+                        if _mean_a < 0.02 and _src_img is not None and getattr(_lk.from_node, 'type', '') == 'TEX_IMAGE':
+                            _g_img = _make_glass_alpha_img(_src_img, 0.28)
+                            _lk.from_node.image = _g_img
+                            if 'Base Color' in bsdf.inputs and bsdf.inputs['Base Color'].is_linked:
+                                _bnode = bsdf.inputs['Base Color'].links[0].from_node
+                                if getattr(_bnode, 'type', '') == 'TEX_IMAGE' and getattr(_bnode, 'image', None) == _src_img:
+                                    _bnode.image = _g_img
                         if hasattr(mat, 'blend_method'):
                             mat.blend_method = 'BLEND'
                         mat.use_backface_culling = False
@@ -776,10 +895,16 @@ for mat in bpy.data.materials:
 
     # Find linked Base Color image
     base_img = None
+    _bn = None
     if bsdf and 'Base Color' in bsdf.inputs and bsdf.inputs['Base Color'].is_linked:
         _bn = bsdf.inputs['Base Color'].links[0].from_node
         if _bn.type == 'TEX_IMAGE':
             base_img = _bn.image
+    if not _is_char_dir and _gm is not None and 'lit_interior' in _gm.get('shader', '') and base_img is not None and _bn is not None:
+        _new_win_img = _make_lit_interior_img(base_img, _gm.get('blinds_tex', ''))
+        if _new_win_img is not base_img:
+            _bn.image = _new_win_img
+            base_img = _new_win_img
 
     # Wire tangent Normal map on rigged characters/entities (or keep existing normal links)
     if _is_char_dir and bsdf and 'Normal' in bsdf.inputs:
@@ -815,12 +940,31 @@ for mat in bpy.data.materials:
             nt.nodes.remove(nd)
 
     if bsdf:
-        _rough = (0.42 if any(t in ml for t in ('weapon', 'blade', 'metal', 'armor')) else 0.65) if _is_char_dir else 0.92
-        _spec = (0.50 if any(t in ml for t in ('weapon', 'blade', 'metal', 'armor')) else 0.35) if _is_char_dir else 0.05
+        if _is_char_dir:
+            _rough = 0.42 if any(t in ml for t in ('weapon', 'blade', 'metal', 'armor')) else 0.65
+            _metal = 0.0
+            _spec = 0.50 if any(t in ml for t in ('weapon', 'blade', 'metal', 'armor')) else 0.35
+        else:
+            _rough = 0.92
+            _metal = 0.0
+            _spec = 0.05
+            if _gm is not None:
+                _sh_m = _gm.get('shader') or ''
+                if 'lit_specialspec' in _sh_m:
+                    _metal = 0.90
+                    _rough = 0.22
+                    _spec = 0.65
+                elif (not _gm.get('has_metallic_map')) and (not bsdf.inputs['Base Color'].is_linked) and float(_gm.get('metallic', 0.0)) >= 0.5:
+                    _metal = min(0.95, float(_gm['metallic']))
+                    _rough = max(0.12, min(0.92, 1.0 - float(_gm.get('smoothness', 0.5))))
+                    _spec = 0.60
+                elif 'lit_interior' in _sh_m or ('transparent' in _sh_m and _gm.get('blend')):
+                    _rough = 0.18
+                    _spec = 0.65
         if 'Roughness' in bsdf.inputs and not bsdf.inputs['Roughness'].is_linked:
             bsdf.inputs['Roughness'].default_value = _rough
         if 'Metallic' in bsdf.inputs and not bsdf.inputs['Metallic'].is_linked:
-            bsdf.inputs['Metallic'].default_value = 0.0
+            bsdf.inputs['Metallic'].default_value = _metal
         for _sp_k in ('Specular IOR Level', 'Specular'):
             if _sp_k in bsdf.inputs and not bsdf.inputs[_sp_k].is_linked:
                 bsdf.inputs[_sp_k].default_value = _spec
@@ -852,6 +996,13 @@ _baked_actions = []
 if _is_char_dir and _master_arm is not None and _anim_dir and os.path.isdir(_anim_dir):
     _anim_files = sorted(_Path(_anim_dir).rglob('*.anim'))
     if _anim_files:
+        _non_eff = [
+            _p for _p in _anim_files
+            if not _p.stem.lower().startswith('eff_') and _p.stem.lower() != 'take 001'
+        ]
+        if _non_eff:
+            _anim_files = _non_eff
+
         def _anim_prio(_p):
             _nl = _p.stem.lower()
             _rank = 5
@@ -859,79 +1010,24 @@ if _is_char_dir and _master_arm is not None and _anim_dir and os.path.isdir(_ani
                 _rank = 0
             elif any(k in _nl for k in ('stand', 'walk', 'run', 'sprint')):
                 _rank = 1
-            elif any(k in _nl for k in ('appear', 'win', 'select', 'switch')):
-                _rank = 2
             elif any(k in _nl for k in ('attack', 'skill', 'special', 'ultimate')):
+                _rank = 2
+            elif any(k in _nl for k in ('appear', 'win', 'select', 'switch')):
                 _rank = 3
             try:
-                _big = 0 if _p.stat().st_size <= 5 * 1024 * 1024 else 1
+                _huge = 0 if _p.stat().st_size <= 80 * 1024 * 1024 else 1
             except OSError:
-                _big = 0
-            return (_rank, _big, len(_nl), _nl)
+                _huge = 0
+            return (_rank, _huge, len(_nl), _nl)
         _anim_files.sort(key=_anim_prio)
-        _anim_files = _anim_files[:max(1, _max_anims)]
+        _anim_budget = max(1, _max_anims)
+        _anim_scan_limit = max(_anim_budget * 3, 48)
 
         try:
             from bpy_extras import anim_utils as _anim_utils
         except Exception:
             _anim_utils = None
         import math as _math
-
-        def _parse_anim_section(lines, start_idx, is_quat):
-            curves = {}
-            leaf_entries = []
-            leaf_counts = {}
-            i = start_idx + 1
-            n = len(lines)
-            base_indent = len(lines[start_idx]) - len(lines[start_idx].lstrip())
-            cur_t, cur_v, ct = [], [], None
-            while i < n:
-                ln = lines[i]
-                s = ln.strip()
-                if not s:
-                    i += 1
-                    continue
-                if (len(ln) - len(ln.lstrip())) <= base_indent and not s.startswith('-'):
-                    break
-                if s.startswith('- curve:'):
-                    cur_t, cur_v, ct = [], [], None
-                elif s.startswith('time:'):
-                    try:
-                        ct = float(s.split(':', 1)[1].strip())
-                    except ValueError:
-                        ct = None
-                elif s.startswith('value:') and ct is not None:
-                    _lb, _rb = s.find('{'), s.rfind('}')
-                    if _lb >= 0 and _rb > _lb:
-                        d = {}
-                        for _pt in s[_lb + 1:_rb].split(','):
-                            if ':' in _pt:
-                                _k, _v = _pt.split(':', 1)
-                                try:
-                                    d[_k.strip()] = float(_v.strip())
-                                except ValueError:
-                                    pass
-                        if d:
-                            cur_t.append(ct)
-                            if is_quat:
-                                cur_v.append((d.get('x', 0.0), d.get('y', 0.0), d.get('z', 0.0), d.get('w', 1.0)))
-                            else:
-                                cur_v.append((d.get('x', 0.0), d.get('y', 0.0), d.get('z', 0.0)))
-                    ct = None
-                elif s.startswith('path:'):
-                    rp = s.split(':', 1)[1].strip().strip("'\"")
-                    if cur_t:
-                        curves[rp] = (cur_t, cur_v)
-                        lf = rp.rsplit('/', 1)[-1]
-                        if lf:
-                            leaf_counts[lf] = leaf_counts.get(lf, 0) + 1
-                            leaf_entries.append((lf, cur_t, cur_v))
-                    cur_t, cur_v, ct = [], [], None
-                i += 1
-            for lf, ta, va in leaf_entries:
-                if leaf_counts.get(lf, 0) == 1 and lf not in curves:
-                    curves[lf] = (ta, va)
-            return curves, i
 
         def _euler_deg_to_quat(vals):
             out = []
@@ -950,30 +1046,117 @@ if _is_char_dir and _master_arm is not None and _anim_dir and os.path.isdir(_ani
                 ))
             return out
 
+        def _decimate_pairs(_ts, _vs, max_keys=120):
+            if max_keys > 0 and len(_ts) > max_keys:
+                _step = max(1, len(_ts) // 90)
+                _idx = list(range(0, len(_ts) - 1, _step)) + [len(_ts) - 1]
+                return [_ts[j] for j in _idx], [_vs[j] for j in _idx]
+            return _ts, _vs
+
         def _load_unity_anim_fast(apath):
-            lines = apath.read_text(encoding='utf-8', errors='ignore').splitlines()
             cname = apath.stem
             rot_c, eul_c, pos_c = {}, {}, {}
-            i, n = 0, len(lines)
-            while i < n:
-                s = lines[i].strip()
-                if s.startswith('m_Name:') and cname == apath.stem:
-                    v = s.split(':', 1)[1].strip().strip("'\"")
-                    if v:
-                        cname = v
-                elif s.startswith('m_RotationCurves:'):
-                    c, i = _parse_anim_section(lines, i, True)
-                    rot_c.update(c)
-                    continue
-                elif s.startswith('m_EulerCurves:'):
-                    c, i = _parse_anim_section(lines, i, False)
-                    eul_c.update(c)
-                    continue
-                elif s.startswith('m_PositionCurves:'):
-                    c, i = _parse_anim_section(lines, i, False)
-                    pos_c.update(c)
-                    continue
-                i += 1
+            sec_maps = {1: rot_c, 2: eul_c, 3: pos_c}
+            leaf_counts = {1: {}, 2: {}, 3: {}}
+            leaf_entries = {1: [], 2: [], 3: []}
+            section = 0  # 0=none, 1=rot, 2=eul, 3=pos
+            sec_indent = 0
+            cur_t, cur_v, ct = [], [], None
+
+            with open(apath, 'rb') as _fh:
+                for raw in _fh:
+                    s = raw.lstrip(b' \t')
+                    if not s or s.startswith((b'\r', b'\n')):
+                        continue
+                    indent = len(raw) - len(s)
+                    b0 = s[0]
+
+                    if section and indent <= sec_indent and b0 != 45:
+                        section = 0
+                        cur_t, cur_v, ct = [], [], None
+
+                    if section == 0:
+                        if b0 == 109:  # 'm'
+                            if s.startswith(b'm_Name:') and cname == apath.stem:
+                                v = s[7:].strip().strip(b'\'"').decode('utf-8', errors='ignore')
+                                if v:
+                                    cname = v
+                            elif s.startswith(b'm_RotationCurves:'):
+                                section = 0 if b'[]' in s else 1
+                                sec_indent = indent
+                                cur_t, cur_v, ct = [], [], None
+                            elif s.startswith(b'm_EulerCurves:'):
+                                section = 0 if b'[]' in s else 2
+                                sec_indent = indent
+                                cur_t, cur_v, ct = [], [], None
+                            elif s.startswith(b'm_PositionCurves:'):
+                                section = 0 if b'[]' in s else 3
+                                sec_indent = indent
+                                cur_t, cur_v, ct = [], [], None
+                        continue
+
+                    if b0 == 45:
+                        if s.startswith(b'- curve:'):
+                            cur_t, cur_v, ct = [], [], None
+                            continue
+                        s = s[1:].lstrip(b' \t')
+                        if not s:
+                            continue
+                        b0 = s[0]
+
+                    if b0 == 116 and s.startswith(b'time:'):
+                        try:
+                            ct = float(s[5:])
+                        except ValueError:
+                            ct = None
+                    elif b0 == 118 and ct is not None and s.startswith(b'value:'):
+                        _lb, _rb = s.find(b'{'), s.rfind(b'}')
+                        if _lb >= 0 and _rb > _lb:
+                            x = y = z = 0.0
+                            w = 1.0
+                            parsed_any = False
+                            for _pt in s[_lb + 1:_rb].split(b','):
+                                if b':' not in _pt:
+                                    continue
+                                _kb, _vb = _pt.split(b':', 1)
+                                _ks = _kb.strip()
+                                try:
+                                    _fv = float(_vb)
+                                except ValueError:
+                                    continue
+                                parsed_any = True
+                                if _ks == b'x':
+                                    x = _fv
+                                elif _ks == b'y':
+                                    y = _fv
+                                elif _ks == b'z':
+                                    z = _fv
+                                elif _ks == b'w':
+                                    w = _fv
+                            if parsed_any:
+                                cur_t.append(ct)
+                                if section == 1:
+                                    cur_v.append((x, y, z, w))
+                                else:
+                                    cur_v.append((x, y, z))
+                        ct = None
+                    elif b0 == 112 and s.startswith(b'path:'):
+                        rp = s[5:].strip().strip(b'\'"').decode('utf-8', errors='ignore')
+                        if cur_t:
+                            ta, va = _decimate_pairs(cur_t, cur_v, 120)
+                            sec_maps[section][rp] = (ta, va)
+                            lf = rp.rsplit('/', 1)[-1]
+                            if lf:
+                                _lc = leaf_counts[section]
+                                _lc[lf] = _lc.get(lf, 0) + 1
+                                leaf_entries[section].append((lf, ta, va))
+                        cur_t, cur_v, ct = [], [], None
+
+            for _sid, _cmap in sec_maps.items():
+                _lc = leaf_counts[_sid]
+                for _lf, _ta, _va in leaf_entries[_sid]:
+                    if _lc.get(_lf, 0) == 1 and _lf not in _cmap:
+                        _cmap[_lf] = (_ta, _va)
             for k, (ta, ev) in eul_c.items():
                 if k not in rot_c and ev:
                     rot_c[k] = (ta, _euler_deg_to_quat(ev))
@@ -982,7 +1165,13 @@ if _is_char_dir and _master_arm is not None and _anim_dir and os.path.isdir(_ani
         # Build bone lookup table (names, paths, CRC32 hashes, and raw local rest transforms)
         _arm_scale = sum(abs(float(v)) for v in _master_arm.matrix_world.to_scale()) / 3.0
         _pos_scale = (1.0 / _arm_scale) if (0.005 < _arm_scale < 0.2) else 1.0
-        _prefixes = ['', f'{_char_name}_Model/', f'{_char_name}/', 'Root/', 'Model/']
+        _prefixes = ['', 'Bone_Root/', 'Root/', 'Root/Bone_Root/', f'{_char_name}_Model/', f'{_char_name}/', 'Model/']
+        _bip_roots = {
+            _m.group(0).lower()
+            for _b in _master_arm.data.bones
+            if (_m := _re.fullmatch(r'bip\d+', _re.sub(r'\.[0-9]+$', '', _b.name), _re.I))
+        }
+        _allow_bip_canon = len(_bip_roots) <= 1
         _bone_records = []
         for _b in _master_arm.data.bones:
             pts = []
@@ -994,10 +1183,20 @@ if _is_char_dir and _master_arm is not None and _anim_dir and os.path.isdir(_ani
             cands = [_b.name]
             for k in range(len(pts)):
                 sub = '/'.join(pts[k:])
-                cands.append(sub)
-                for _pf in _prefixes:
-                    full_sub = _pf + sub
-                    cands.append(f'path_{_zlib.crc32(full_sub.encode("utf-8"))}')
+                sub_clean = _re.sub(r'\.[0-9]+(?=/|$)', '', sub)
+                _sub_vars = (sub, sub_clean) if sub_clean != sub else (sub,)
+                for _sv in _sub_vars:
+                    for _pf in _prefixes:
+                        full_sub = _pf + _sv
+                        cands.append(full_sub)
+                        cands.append(f'path_{_zlib.crc32(full_sub.encode("utf-8"))}')
+                if _allow_bip_canon:
+                    _canon_sub = _re.sub(r'\bbip\d+\b', 'Bip001', sub_clean, flags=_re.I)
+                    if _canon_sub != sub_clean:
+                        for _pf in _prefixes:
+                            _full_c = _pf + _canon_sub
+                            cands.append(_full_c)
+                            cands.append(f'path_{_zlib.crc32(_full_c.encode("utf-8"))}')
             loc_m = (_b.parent.matrix_local.inverted() @ _b.matrix_local) if _b.parent else _b.matrix_local
             rest_q = loc_m.to_quaternion()
             inv_rest_q = rest_q.inverted()
@@ -1012,7 +1211,9 @@ if _is_char_dir and _master_arm is not None and _anim_dir and os.path.isdir(_ani
         except Exception:
             pass
 
-        for _ap in _anim_files:
+        for _ap in _anim_files[:_anim_scan_limit]:
+            if len(_baked_actions) >= _anim_budget:
+                break
             try:
                 _cname, _rot_c, _pos_c = _load_unity_anim_fast(_ap)
                 if not _rot_c and not _pos_c:
@@ -1039,14 +1240,10 @@ if _is_char_dir and _master_arm is not None and _anim_dir and os.path.isdir(_ani
                     _pc_hit = next((_pos_c[_c] for _c in _cands if _c in _pos_c), None)
                     if _rc_hit is None and _pc_hit is None:
                         continue
+                    _bname_q = _bname.replace('\\', '\\\\').replace('"', '\\"')
                     _dqs = None
                     if _rc_hit is not None:
                         _ts, _qvs = _rc_hit
-                        if len(_ts) > 120:
-                            _step = max(1, len(_ts) // 90)
-                            _idx = list(range(0, len(_ts) - 1, _step)) + [len(_ts) - 1]
-                            _ts = [_ts[i] for i in _idx]
-                            _qvs = [_qvs[i] for i in _idx]
                         _prev_q = None
                         _rows = []
                         for _t, (_qx, _qy, _qz, _qw) in zip(_ts, _qvs):
@@ -1057,7 +1254,6 @@ if _is_char_dir and _master_arm is not None and _anim_dir and os.path.isdir(_ani
                             _prev_q = _dq
                             _rows.append((1.0 + _t * 60.0, _dq))
                         _dqs = _rows
-                        _bname_q = _bname.replace('\\', '\\\\').replace('"', '\\"')
                         _dp = f'pose.bones["{_bname_q}"].rotation_quaternion'
                         for _ci, _attr_i in enumerate((0, 1, 2, 3)):
                             _fc = _fcurves.new(data_path=_dp, index=_attr_i)
@@ -1071,7 +1267,7 @@ if _is_char_dir and _master_arm is not None and _anim_dir and os.path.isdir(_ani
 
                     if _pc_hit is not None:
                         _pts, _pvs = _pc_hit
-                        _is_root_bone = (_bname.lower() in ('bip001', 'root', 'bone_root', 'bip001 pelvis'))
+                        _is_root_bone = bool(_re.fullmatch(r'bip\d+(?: pelvis)?|root|bone_root', _bname.lower()))
                         if not _is_root_bone:
                             _max_pd = max(
                                 (_Vec((-_px * _pos_scale, _py * _pos_scale, _pz * _pos_scale)) - _rt).length
@@ -1081,11 +1277,6 @@ if _is_char_dir and _master_arm is not None and _anim_dir and os.path.isdir(_ani
                         else:
                             _include_pos = True
                         if _include_pos and _pvs:
-                            if len(_pts) > 120:
-                                _step = max(1, len(_pts) // 90)
-                                _idx = list(range(0, len(_pts) - 1, _step)) + [len(_pts) - 1]
-                                _pts = [_pts[i] for i in _idx]
-                                _pvs = [_pvs[i] for i in _idx]
                             _prows = []
                             for _t, (_px, _py, _pz) in zip(_pts, _pvs):
                                 _up = _Vec((-_px * _pos_scale, _py * _pos_scale, _pz * _pos_scale))

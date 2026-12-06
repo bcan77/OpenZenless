@@ -1,12 +1,19 @@
 """Offline tests for v1.0.5 map material, transparency, emission & diffuse-priority fixes."""
 from __future__ import annotations
 
+import ast
 import json
+import struct
 import tempfile
 import unittest
 from pathlib import Path
 
 from openzenless import indexer, tools
+
+try:
+    from openzenless import viewer3d
+except Exception:
+    viewer3d = None
 
 
 _UPSTREAM_MODEL_CONVERTER_OTHER_SECTIONS = """using Newtonsoft.Json;
@@ -420,6 +427,125 @@ class TestMapMaterialFixes(unittest.TestCase):
             self.assertFalse(glass["alpha_clip"])
             self.assertTrue(glass["blend"])
             self.assertAlmostEqual(glass["color"][3], 0.32, places=3)
+
+    def test_blender_convert_lit_interior_specialspec_and_glass_alpha_rules(self):
+        bc_path = Path(__file__).resolve().parent.parent / "openzenless" / "blender_convert.py"
+        src = bc_path.read_text(encoding="utf-8")
+        # Ensure valid Python syntax
+        ast.parse(src, filename=str(bc_path))
+
+        # 1. Material JSON scan extracts metallic/smoothness/has_metallic_map/blinds_tex
+        for tok in (
+            "'metallic': _metallic",
+            "'smoothness': _smoothness",
+            "'has_metallic_map': _has_metal_map",
+            "'blinds_tex': _blinds_tex",
+            "_make_lit_interior_img",
+            "_make_glass_alpha_img",
+        ):
+            self.assertIn(tok, src)
+
+        # 2. Lit_SpecialSpec / untextured metallic / Lit_Interior PBR branches
+        self.assertIn("if 'lit_specialspec' in _sh_m:", src)
+        self.assertIn("not _gm.get('has_metallic_map')", src)
+        self.assertIn("min(0.95, float(_gm['metallic']))", src)
+        self.assertIn("'lit_interior' in _sh_m", src)
+        self.assertIn("_rough = 0.18", src)
+
+        # 3. TransparentLit_V2 zero-alpha glass repair updates both Alpha & Base Color nodes
+        self.assertIn("if _mean_a < 0.02 and _src_img is not None", src)
+        self.assertIn("_bnode.image = _g_img", src)
+
+    @unittest.skipIf(viewer3d is None, "viewer3d dependencies not installed")
+    def test_viewer3d_loads_metallic_and_roughness_with_safe_default(self):
+        # Build a minimal valid GLB with 1 triangle shared across 3 primitives/materials
+        pos_bytes = struct.pack("<9f", 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0)
+        nrm_bytes = struct.pack("<9f", 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0)
+        idx_bytes = struct.pack("<3H", 0, 1, 2) + b"\x00\x00"  # pad to 4 bytes
+        bin_blob = pos_bytes + nrm_bytes + idx_bytes
+
+        materials = [
+            {
+                "name": "Roscaelifer_Prop_Statue_03_01",
+                "pbrMetallicRoughness": {
+                    "baseColorFactor": [1.0, 1.0, 1.0, 1.0],
+                    "metallicFactor": 0.9,
+                    "roughnessFactor": 0.22,
+                },
+            },
+            {
+                "name": "Standard_Matte_Wall",
+                "pbrMetallicRoughness": {
+                    "baseColorFactor": [0.8, 0.8, 0.8, 1.0],
+                },
+            },
+            {
+                "name": "SkyScraper_Prop_Statue_06_02",
+                "pbrMetallicRoughness": {
+                    "baseColorFactor": [0.143, 0.189, 0.453, 1.0],
+                    "metallicFactor": 0.879,
+                    "roughnessFactor": 0.242,
+                },
+            },
+        ]
+        gltf_dict = {
+            "asset": {"version": "2.0"},
+            "scene": 0,
+            "scenes": [{"nodes": [0]}],
+            "nodes": [{"name": "TestNode", "mesh": 0}],
+            "meshes": [{
+                "name": "TestMesh",
+                "primitives": [
+                    {"attributes": {"POSITION": 0, "NORMAL": 1}, "indices": 2, "material": mi}
+                    for mi in range(len(materials))
+                ],
+            }],
+            "materials": materials,
+            "buffers": [{"byteLength": len(bin_blob)}],
+            "bufferViews": [
+                {"buffer": 0, "byteOffset": 0, "byteLength": len(pos_bytes)},
+                {"buffer": 0, "byteOffset": len(pos_bytes), "byteLength": len(nrm_bytes)},
+                {"buffer": 0, "byteOffset": len(pos_bytes) + len(nrm_bytes), "byteLength": 6},
+            ],
+            "accessors": [
+                {"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3", "min": [0, 0, 0], "max": [1, 1, 0]},
+                {"bufferView": 1, "componentType": 5126, "count": 3, "type": "VEC3"},
+                {"bufferView": 2, "componentType": 5123, "count": 3, "type": "SCALAR"},
+            ],
+        }
+        jbytes = json.dumps(gltf_dict, separators=(",", ":")).encode("utf-8")
+        while len(jbytes) % 4:
+            jbytes += b" "
+        total_len = 12 + 8 + len(jbytes) + 8 + len(bin_blob)
+        glb = (
+            struct.pack("<III", 0x46546C67, 2, total_len)
+            + struct.pack("<II", len(jbytes), 0x4E4F534A)
+            + jbytes
+            + struct.pack("<II", len(bin_blob), 0x004E4942)
+            + bin_blob
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            glb_path = Path(td) / "test.glb"
+            glb_path.write_bytes(glb)
+            sc = viewer3d.load_glb_scene(glb_path)
+            self.assertEqual(len(sc.submeshes), 3)
+
+            sm_chrome, sm_matte, sm_statue06 = sc.submeshes
+            self.assertAlmostEqual(sm_chrome.metallic, 0.9, places=4)
+            self.assertAlmostEqual(sm_chrome.roughness, 0.22, places=4)
+
+            # Omitted metallicFactor must default safely to 0.0 (not glTF's 1.0)
+            self.assertAlmostEqual(sm_matte.metallic, 0.0, places=4)
+            self.assertAlmostEqual(sm_matte.roughness, 0.92, places=4)
+
+            self.assertAlmostEqual(sm_statue06.metallic, 0.879, places=3)
+            self.assertAlmostEqual(sm_statue06.roughness, 0.242, places=3)
+            self.assertAlmostEqual(sm_statue06.color[2], 0.453, places=3)
+
+        # Verify shader contains metallic reflection uniforms
+        self.assertIn("uniform float u_metallic;", viewer3d._TOON_FRAG)
+        self.assertIn("uniform float u_roughness;", viewer3d._TOON_FRAG)
 
 
 if __name__ == "__main__":
