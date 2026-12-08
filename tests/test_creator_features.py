@@ -9,9 +9,17 @@ import unittest
 import zlib
 from types import SimpleNamespace
 
-import numpy as np
+try:
+    import numpy as np
+except Exception:
+    np = None
 
-from openzenless import exporters, lighting, vfx, viewer3d
+from openzenless import exporters, lighting, vfx
+
+try:
+    from openzenless import viewer3d
+except Exception:
+    viewer3d = None
 
 
 def _make_bone(name: str, parent: int, pos=(0.0, 0.0, 0.0)) -> viewer3d.GLBone:
@@ -158,6 +166,7 @@ class TestCreatorFeatures(unittest.TestCase):
         self.assertFalse(vfx._is_utility_vfx_tex("Eff_MeleeTrail_253"))
         self.assertFalse(vfx._is_utility_vfx_tex("Eff_Glow_Soft"))
 
+    @unittest.skipIf(viewer3d is None or np is None, "viewer3d/numpy dependencies not installed")
     def test_parse_unity_anim_stream_full_parses_blendshape_float_curves_and_preserves_6tuple(self):
         crc_blink = str(zlib.crc32(b"Face_EyeBlink") & 0xFFFFFFFF)
         anim_yaml = f"""%YAML 1.1
@@ -204,6 +213,7 @@ AnimationClip:
             self.assertAlmostEqual(float(vs[1]), 1.0, places=4)
             self.assertAlmostEqual(float(vs[2]), 0.0, places=4)
 
+    @unittest.skipIf(viewer3d is None or np is None, "viewer3d/numpy dependencies not installed")
     def test_root_motion_toggle_follow_cam_and_face_overlay_morphs(self):
         crc_smile = str(zlib.crc32(b"Smile") & 0xFFFFFFFF)
         bones = [

@@ -8,8 +8,6 @@ import tempfile
 from pathlib import Path
 import struct
 
-import numpy as np
-
 from . import config as cfg
 from . import vfx
 from .indexer import load_oz_map_index
@@ -20,7 +18,7 @@ def _emit(log_cb, msg: str) -> None:
         log_cb(msg)
 
 
-def _quat_to_mat3(q: list[float] | tuple[float, ...]) -> np.ndarray:
+def _quat_to_mat3(q: list[float] | tuple[float, ...]) -> list[list[float]]:
     """Convert xyzw quaternion to 3x3 rotation matrix."""
     x, y, z, w = float(q[0]), float(q[1]), float(q[2]), float(q[3])
     n = math.sqrt(x * x + y * y + z * z + w * w)
@@ -35,32 +33,37 @@ def _quat_to_mat3(q: list[float] | tuple[float, ...]) -> np.ndarray:
     xx, yy, zz = x * x, y * y, z * z
     xy, xz, yz = x * y, x * z, y * z
     wx, wy, wz = w * x, w * y, w * z
-    return np.array(
-        [
-            [1.0 - 2.0 * (yy + zz), 2.0 * (xy - wz), 2.0 * (xz + wy)],
-            [2.0 * (xy + wz), 1.0 - 2.0 * (xx + zz), 2.0 * (yz - wx)],
-            [2.0 * (xz - wy), 2.0 * (yz + wx), 1.0 - 2.0 * (xx + yy)],
-        ],
-        dtype=np.float64,
-    )
+    return [
+        [1.0 - 2.0 * (yy + zz), 2.0 * (xy - wz), 2.0 * (xz + wy)],
+        [2.0 * (xy + wz), 1.0 - 2.0 * (xx + zz), 2.0 * (yz - wx)],
+        [2.0 * (xz - wy), 2.0 * (yz + wx), 1.0 - 2.0 * (xx + yy)],
+    ]
 
 
 def _trs_unity_mat4(
     pos: list[float] | tuple[float, ...],
     rot_xyzw: list[float] | tuple[float, ...],
     scale: list[float] | tuple[float, ...],
-) -> np.ndarray:
+) -> list[list[float]]:
     """Build 4x4 local TRS matrix in Unity coordinates."""
-    m = np.eye(4, dtype=np.float64)
     r3 = _quat_to_mat3(rot_xyzw)
     sx, sy, sz = float(scale[0]), float(scale[1]), float(scale[2])
-    m[:3, 0] = r3[:, 0] * sx
-    m[:3, 1] = r3[:, 1] * sy
-    m[:3, 2] = r3[:, 2] * sz
-    m[0, 3] = float(pos[0])
-    m[1, 3] = float(pos[1])
-    m[2, 3] = float(pos[2])
-    return m
+    return [
+        [r3[0][0] * sx, r3[0][1] * sy, r3[0][2] * sz, float(pos[0])],
+        [r3[1][0] * sx, r3[1][1] * sy, r3[1][2] * sz, float(pos[1])],
+        [r3[2][0] * sx, r3[2][1] * sy, r3[2][2] * sz, float(pos[2])],
+        [0.0, 0.0, 0.0, 1.0],
+    ]
+
+
+def _mat4_mul(a: list[list[float]], b: list[list[float]]) -> list[list[float]]:
+    return [
+        [
+            a[i][0] * b[0][j] + a[i][1] * b[1][j] + a[i][2] * b[2][j] + a[i][3] * b[3][j]
+            for j in range(4)
+        ]
+        for i in range(4)
+    ]
 
 
 def parse_unity_light_raw(data: bytes) -> dict | None:
@@ -148,24 +151,31 @@ def resolve_transform_world(
     if not chain:
         return None
 
-    world = np.eye(4, dtype=np.float64)
+    world: list[list[float]] = [
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ]
     for tnode in reversed(chain):
         lpos = tnode.get("local_pos") or (0.0, 0.0, 0.0)
         lrot = tnode.get("local_rot") or (0.0, 0.0, 0.0, 1.0)
         lscl = tnode.get("local_scale") or (1.0, 1.0, 1.0)
-        world = world @ _trs_unity_mat4(lpos, lrot, lscl)
+        world = _mat4_mul(world, _trs_unity_mat4(lpos, lrot, lscl))
 
-    ux, uy, uz = float(world[0, 3]), float(world[1, 3]), float(world[2, 3])
+    ux, uy, uz = float(world[0][3]), float(world[1][3]), float(world[2][3])
     if not all(math.isfinite(v) for v in (ux, uy, uz)):
         return None
-    fwd = world[:3, :3] @ np.array([0.0, 0.0, 1.0], dtype=np.float64)
-    fn = float(np.linalg.norm(fwd))
+    fx, fy, fz = float(world[0][2]), float(world[1][2]), float(world[2][2])
+    fn = math.sqrt(fx * fx + fy * fy + fz * fz)
     if fn > 1e-6:
-        fwd /= fn
+        fx /= fn
+        fy /= fn
+        fz /= fn
     else:
-        fwd = np.array([0.0, -1.0, 0.0], dtype=np.float64)
+        fx, fy, fz = 0.0, -1.0, 0.0
     pos_gltf = [round(-ux, 4), round(uy, 4), round(uz, 4)]
-    dir_gltf = [round(float(-fwd[0]), 4), round(float(fwd[1]), 4), round(float(fwd[2]), 4)]
+    dir_gltf = [round(-fx, 4), round(fy, 4), round(fz, 4)]
     return pos_gltf, dir_gltf
 
 
@@ -399,15 +409,24 @@ def extract_map_lights(
 
     all_pts = [lt["pos"] for lt in dedup_local if "pos" in lt]
     if all_pts:
-        arr = np.asarray(all_pts, dtype=np.float64)
-        if len(arr) >= 10:
-            bmin = np.percentile(arr, 5, axis=0)
-            bmax = np.percentile(arr, 95, axis=0)
-        else:
-            bmin = arr.min(axis=0)
-            bmax = arr.max(axis=0)
-        ctr = (bmin + bmax) * 0.5
-        rad = float(np.linalg.norm(bmax - bmin) * 0.5)
+        def _pct(vals: list[float], q: float) -> float:
+            k = (len(vals) - 1) * (q / 100.0)
+            f = math.floor(k)
+            c = min(len(vals) - 1, f + 1)
+            return vals[f] + (vals[c] - vals[f]) * (k - f)
+
+        bmin: list[float] = []
+        bmax: list[float] = []
+        for axis in range(3):
+            col = sorted(float(p[axis]) for p in all_pts)
+            if len(col) >= 10:
+                bmin.append(_pct(col, 5.0))
+                bmax.append(_pct(col, 95.0))
+            else:
+                bmin.append(col[0])
+                bmax.append(col[-1])
+        ctr = [(bmin[a] + bmax[a]) * 0.5 for a in range(3)]
+        rad = math.sqrt(sum((bmax[a] - bmin[a]) ** 2 for a in range(3))) * 0.5
         bounds = {
             "min": [round(float(v), 3) for v in bmin],
             "max": [round(float(v), 3) for v in bmax],
