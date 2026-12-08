@@ -9,7 +9,7 @@ import sys
 import threading
 from pathlib import Path
 
-from . import __version__, catalog, cdn_downloader, config as cfg, error_reporting, portraits
+from . import __version__, catalog, cdn_downloader, config as cfg, error_reporting, portraits, vfx
 from .adb_import import (
     adb_connect_wireless,
     detect_remote_files_dir,
@@ -32,6 +32,7 @@ from .exporters import (
     export_audio_pck,
     export_blk_asset_types,
     export_character_animations_only,
+    export_character_effects,
     export_character_family,
     export_character_full,
     export_data_pack,
@@ -39,10 +40,14 @@ from .exporters import (
     export_entity_full,
     export_fonts,
     export_full_game,
+    export_game_shaders,
+    export_map_lights,
+    export_scene_effects,
     export_scene_map,
     export_spine_rig,
     export_texture_section,
     export_ui_sprite_group,
+    export_vfx_prefab,
     reset_export_cancel,
     scan_audio_groups,
 )
@@ -2666,7 +2671,10 @@ def launch_gui(root_path: Path):
 
         def _build_viewer_page(self) -> QWidget:
             if NativeViewerWidget is not None:
-                self.viewer_widget = NativeViewerWidget(choose_output_cb=self._choose_output_root)
+                self.viewer_widget = NativeViewerWidget(
+                    choose_output_cb=self._choose_output_root,
+                    game_root_cb=lambda: self.game_root,
+                )
                 return self.viewer_widget
 
             class _FallbackViewerWidget(QWidget):
@@ -2895,7 +2903,14 @@ def launch_gui(root_path: Path):
             self.btn_basic_export_group = QPushButton("Export Family")
             self.btn_basic_export_group.clicked.connect(self._basic_export_group)
             self.btn_basic_export_group.setVisible(False)
+            self.btn_basic_export_fx = QPushButton("Export FX")
+            self.btn_basic_export_fx.clicked.connect(self._basic_export_fx)
+            self.btn_basic_export_fx.setToolTip("Extract character/scene VFX prefabs and trigger events")
+            self.btn_basic_export_fx.setVisible(False)
             self.chk_basic_shaders = QCheckBox("Export Shaders && Materials")
+            self.chk_basic_toon_blend = QCheckBox("Blender Toon Shader")
+            self.chk_basic_toon_blend.setChecked(True)
+            self.chk_basic_toon_blend.setToolTip("Apply ZZZ_Toon_Shader node group and organized Bone Collections to the exported .blend file")
             self.chk_basic_bnk = QCheckBox("Extract .bnk SFX")
             self.chk_basic_bnk.setChecked(True)
             self.chk_basic_bnk.setVisible(False)
@@ -2910,6 +2925,7 @@ def launch_gui(root_path: Path):
             btn_row2.setSpacing(6)
             btn_row2.addWidget(self.btn_basic_export2)
             btn_row2.addWidget(self.btn_basic_export_group)
+            btn_row2.addWidget(self.btn_basic_export_fx)
             btn_row2.addWidget(self.btn_basic_inspect)
             btn_row2.addStretch()
             d_lay.addLayout(btn_row2)
@@ -2917,6 +2933,7 @@ def launch_gui(root_path: Path):
             opt_row = QHBoxLayout()
             opt_row.setSpacing(12)
             opt_row.addWidget(self.chk_basic_shaders)
+            opt_row.addWidget(self.chk_basic_toon_blend)
             opt_row.addWidget(self.chk_basic_bnk)
             opt_row.addStretch()
             d_lay.addLayout(opt_row)
@@ -3069,6 +3086,7 @@ def launch_gui(root_path: Path):
             n_spine = len((self.media_index.get("spine") or {}))
             n_sprites = len((self.media_index.get("ui_sprites") or {}))
             n_clean_tex = sum(1 for k in self.texture_sections if catalog.is_texture_section(k))
+            n_vfx = len(vfx.find_vfx_prefabs("", limit=200_000))
             pcks = list((self.files_root / "Audio").rglob("*.pck")) if (self.files_root / "Audio").exists() else []
             n_data = 1 + len((self.media_index.get("data_packs") or {}))
             entries = [
@@ -3078,6 +3096,7 @@ def launch_gui(root_path: Path):
                 ("npcs", f"NPCs ({n_npcs})"),
                 ("weapons", f"W-Engines & Props ({n_weapons})"),
                 ("maps", f"Curated Maps ({len(self.curated_maps)})"),
+                ("vfx", f"Effects / VFX ({n_vfx})"),
                 ("media2d", f"UI, Sprites & Spine 2D ({n_sprites + n_spine + n_clean_tex})"),
                 ("audio", f"Audio ({len(pcks)} .pck)"),
                 ("fonts", f"Fonts & Game Data ({n_data})"),
@@ -3519,6 +3538,46 @@ def launch_gui(root_path: Path):
                         "curated": st in self.curated_maps, "info": info,
                     })
 
+            elif cat == "vfx":
+                for label, key in (
+                    ("All Effects", "all"),
+                    ("Character Combat", "combat"),
+                    ("Trails & Slashes", "trail"),
+                    ("Scene & Ambient (Loop)", "loop"),
+                    ("Story & Event", "story"),
+                ):
+                    self.basic_kind_combo.addItem(label, key)
+                self.basic_kind_combo.setVisible(True)
+                ready_vfx: set[str] = set()
+                for gr in glb_roots:
+                    er = vfx.effects_root(gr)
+                    if er.is_dir():
+                        for m in er.glob("*/vfx_bundle.json"):
+                            ready_vfx.add(m.parent.name.lower())
+                for rec in vfx.find_vfx_prefabs("", limit=200_000):
+                    enm = rec["name"]
+                    el = enm.lower()
+                    if any(t in el for t in ("_trail", "_slash", "_hit", "_weapon")):
+                        kk = "trail"
+                    elif "loop" in el or "stage_" in el or "scene_" in el:
+                        kk = "loop"
+                    elif any(t in el for t in ("_cs_", "mainplot", "quest", "story", "cutscene")):
+                        kk = "story"
+                    else:
+                        kk = "combat"
+                    st = Path(rec.get("blk") or "").name or "indexed"
+                    if vfx.sanitize_name(enm).lower() in ready_vfx:
+                        st += " • Ready"
+                    items.append({
+                        "cat": "vfx",
+                        "name": enm,
+                        "status": st,
+                        "id": enm,
+                        "blocks": [rec["blk"]] if rec.get("blk") else [],
+                        "kind_key": kk,
+                        "vfx_rec": rec,
+                    })
+
             elif cat == "media2d":
                 for label, key in (
                     ("Curated 2D (Sprites, Spine & Clean Sections)", "curated2d"),
@@ -3671,6 +3730,21 @@ def launch_gui(root_path: Path):
                     "id": "fonts_all",
                     "blocks": font_blks,
                 })
+                shader_blks = []
+                s_idx = cfg.CACHE_DIR / "asset_map" / "shaders_index_auto.json"
+                if s_idx.is_file():
+                    try:
+                        shader_blks = json.loads(s_idx.read_text(encoding="utf-8", errors="ignore")).get("blocks") or []
+                    except Exception:
+                        shader_blks = []
+                items.append({
+                    "cat": "fonts",
+                    "subkind": "shaders_all",
+                    "name": "In-Game Shaders (.shader)",
+                    "status": f"{len(shader_blks)} indexed .blk" if shader_blks else "AnimeStudio CLI",
+                    "id": "shaders_all",
+                    "blocks": shader_blks,
+                })
                 for dk, dp in (self.media_index.get("data_packs") or {}).items():
                     blks = dp.get("blks") or []
                     items.append({
@@ -3816,15 +3890,33 @@ def launch_gui(root_path: Path):
                     to_expand.append(node)
                 return node
 
+            shown_count = 0
+            truncated_vfx = False
             for r in self.basic_all_items:
                 if not _kind_ok(r):
                     continue
                 if q and not _row_tree_matches_q(r):
                     continue
+                if r.get("cat") == "vfx" and shown_count >= 500:
+                    truncated_vfx = True
+                    continue
                 top = _build_tree_node(r)
                 self.basic_tree.addTopLevelItem(top)
+                shown_count += 1
                 if first_item is None:
                     first_item = top
+            if truncated_vfx:
+                hint_row = {
+                    "cat": "vfx",
+                    "is_folder": True,
+                    "name": "Showing first 500 matches — type in Search to filter all 70k+ VFX",
+                    "status": f"500 / {len(self.basic_all_items):,}",
+                    "id": "",
+                    "blocks": [],
+                }
+                hint_node = QTreeWidgetItem([hint_row["name"], hint_row["status"], ""])
+                hint_node.setData(0, Qt.UserRole, hint_row)
+                self.basic_tree.addTopLevelItem(hint_node)
             for exp_node in to_expand:
                 exp_node.setExpanded(True)
             if first_item is not None:
@@ -3874,7 +3966,9 @@ def launch_gui(root_path: Path):
                 self.btn_basic_export1.setEnabled(False)
                 self.btn_basic_export2.setVisible(False)
                 self.btn_basic_export_group.setVisible(False)
+                self.btn_basic_export_fx.setVisible(False)
                 self.chk_basic_shaders.setVisible(False)
+                self.chk_basic_toon_blend.setVisible(False)
                 self.chk_basic_bnk.setVisible(False)
                 return
 
@@ -3885,12 +3979,15 @@ def launch_gui(root_path: Path):
                 bool(r.get("blocks")) or bool(r.get("path")) or bool(r.get("pck_paths")) or cat == "fonts"
             )
             self.btn_basic_inspect.setEnabled(can_inspect)
-            self.btn_basic_view3d.setVisible((not is_folder) and cat in ("characters", "bangboo", "monsters", "npcs", "weapons", "maps"))
+            self.btn_basic_view3d.setVisible((not is_folder) and cat in ("characters", "bangboo", "monsters", "npcs", "weapons", "maps", "vfx"))
+            self.btn_basic_view3d.setText("Preview in 3D Viewer" if cat == "vfx" else "3D Viewer")
             self.btn_basic_export1.setEnabled(not is_folder)
-            self.btn_basic_export2.setVisible((not is_folder) and cat in ("characters", "bangboo", "monsters", "npcs"))
+            self.btn_basic_export2.setVisible((not is_folder) and cat in ("characters", "bangboo", "monsters", "npcs", "maps"))
             mem_ids = r.get("family_member_ids") or []
             self.btn_basic_export_group.setVisible(cat == "characters" and len(mem_ids) > 1)
+            self.btn_basic_export_fx.setVisible((not is_folder) and cat in ("characters", "maps"))
             self.chk_basic_shaders.setVisible(cat in ("characters", "bangboo", "monsters", "npcs", "weapons", "maps") and (not is_folder or is_group_ctr))
+            self.chk_basic_toon_blend.setVisible(cat in ("characters", "bangboo", "monsters", "npcs", "weapons") and (not is_folder or is_group_ctr))
             self.chk_basic_bnk.setVisible(cat == "audio")
 
             vis = self._resolve_item_visual(r)
@@ -3934,6 +4031,8 @@ def launch_gui(root_path: Path):
                     "destruction": "Destructible",
                 }.get(str(info.get("kind") or cat).lower(), str(info.get("kind") or cat).title())
                 badges.append((kind_lbl, "#1b2232", "#cbd5e1"))
+            elif cat == "vfx":
+                badges.append((str(r.get("kind_key") or "VFX").title(), "#251d30", "#c084fc"))
             elif cat in ("media2d", "audio", "fonts"):
                 badges.append((str(r.get("subkind") or cat).replace("_", " ").title(), "#1b2232", "#cbd5e1"))
             self._set_hero_badges(badges)
@@ -4047,6 +4146,16 @@ def launch_gui(root_path: Path):
                     extra_rows.append(("Duplicate Of", info["variant_of"]))
                 if ex_list:
                     extra_rows.append(("Extra Layers", ", ".join(ex_list[:8])))
+            elif cat == "vfx":
+                vrec = r.get("vfx_rec") or {}
+                stats = [
+                    ("Type", str(r.get("kind_key") or "VFX").title()),
+                    ("Prefab Name", r["id"]),
+                    ("Container .blk", Path(str(vrec.get("blk") or "")).name or "—"),
+                    ("Local Sources", src_stat),
+                ]
+                if vrec.get("cab"):
+                    extra_rows.append(("Root CAB", str(vrec["cab"])))
             elif cat == "audio":
                 if r.get("subkind") == "mapped_group":
                     pcks = r.get("pck_paths") or []
@@ -4090,6 +4199,9 @@ def launch_gui(root_path: Path):
                     self.btn_basic_export_group.setText(f"Family ({len(mem_ids)})")
             elif cat == "maps":
                 self.btn_basic_export1.setText("Export Map (GLB)")
+                self.btn_basic_export2.setText("Export Lights")
+            elif cat == "vfx":
+                self.btn_basic_export1.setText("Export Effect")
             elif cat == "media2d":
                 sk = r.get("subkind")
                 self.btn_basic_export1.setText(
@@ -4100,7 +4212,12 @@ def launch_gui(root_path: Path):
             elif cat == "audio":
                 self.btn_basic_export1.setText("Extract Mapped Group" if r.get("subkind") == "mapped_group" else "Unpack .pck Audio")
             elif cat == "fonts":
-                self.btn_basic_export1.setText("Export Data Pack" if r.get("subkind") == "data_pack" else "Export All Fonts")
+                sk = r.get("subkind")
+                self.btn_basic_export1.setText(
+                    "Export All Shaders" if sk == "shaders_all"
+                    else "Export Data Pack" if sk == "data_pack"
+                    else "Export All Fonts"
+                )
 
             exp_dir = {
                 "characters": cfg.FINAL_ROOT / "Characters" / r["id"],
@@ -4114,8 +4231,11 @@ def launch_gui(root_path: Path):
                 ),
             }.get(cat)
             glb_ready = None
+            sidecar_ready = None
             if (not is_folder) and cat in ("characters", "bangboo", "monsters", "npcs", "weapons", "maps"):
                 glb_ready = catalog.find_exported_glb(r["id"], cfg.get_export_search_roots())
+            elif (not is_folder) and cat == "vfx":
+                sidecar_ready = self._find_exported_sidecar("vfx", r["id"])
 
             html_parts = [
                 "<style>"
@@ -4135,6 +4255,10 @@ def launch_gui(root_path: Path):
             if glb_ready is not None:
                 html_parts.append(
                     f"<div class='box ok'><b>&#10003; Ready in 3D Viewer</b> &mdash; <span class='mono'>{_esc(glb_ready.name)}</span></div>"
+                )
+            elif sidecar_ready is not None:
+                html_parts.append(
+                    f"<div class='box ok'><b>&#10003; Ready in 3D Viewer</b> &mdash; <span class='mono'>{_esc(sidecar_ready.parent.name)}/{_esc(sidecar_ready.name)}</span></div>"
                 )
             elif total_blk > 0 and found_blk == total_blk:
                 html_parts.append(
@@ -4212,7 +4336,7 @@ def launch_gui(root_path: Path):
                 return
             cat = r["cat"]
             self._switch_mode(1)
-            if cat in ("characters", "bangboo", "monsters", "npcs", "weapons", "maps", "media2d"):
+            if cat in ("characters", "bangboo", "monsters", "npcs", "weapons", "maps", "vfx", "media2d"):
                 self._open_block_group(f"{cat.title()}: {r['name']}", r.get("blocks", []))
             elif cat == "audio":
                 if r.get("path"):
@@ -4318,11 +4442,39 @@ def launch_gui(root_path: Path):
             self._on_basic_item_selected()
             return int(done_rc[0])
 
+        @staticmethod
+        def _find_exported_sidecar(kind: str, item_id: str) -> Path | None:
+            sname = vfx.sanitize_name(item_id)
+            if kind == "vfx":
+                for gr in cfg.get_export_search_roots():
+                    cand = vfx.effects_root(gr) / sname / "vfx_bundle.json"
+                    if cand.is_file():
+                        return cand
+            return None
+
         def _basic_view_in_3d(self):
             r = self._selected_basic_item()
             if not r or r.get("is_folder"):
                 return
             cat = r["cat"]
+            if cat == "vfx":
+                bundle_p = self._find_exported_sidecar("vfx", r["id"])
+                if bundle_p is None:
+                    out_dir = cfg.FINAL_ROOT
+                    rc = self._run_basic_export(
+                        f"Exporting VFX {r['id']}",
+                        lambda cb: export_vfx_prefab(
+                            r["id"], game_root=self.game_root, out_root=out_dir, log_cb=cb,
+                        ),
+                    )
+                    if rc == 0:
+                        bundle_p = self._find_exported_sidecar("vfx", r["id"])
+                if bundle_p is not None and bundle_p.is_file():
+                    self._switch_mode(2)
+                    self.viewer_widget.load_vfx_preview(bundle_p)
+                else:
+                    QMessageBox.information(self, "3D Viewer", f"Could not export VFX {r['id']}.")
+                return
             if cat not in ("characters", "bangboo", "monsters", "npcs", "weapons", "maps"):
                 return
             glb_p = catalog.find_exported_glb(r["id"], cfg.get_export_search_roots())
@@ -4377,17 +4529,26 @@ def launch_gui(root_path: Path):
             out_dir = Path(out)
             cfg.record_export_dir(out_dir)
             export_shaders = self.chk_basic_shaders.isChecked()
+            toon_blend = self.chk_basic_toon_blend.isChecked()
             extract_bnk = self.chk_basic_bnk.isChecked()
             if cat in ("characters", "bangboo"):
                 self._run_basic_export(
                     f"Exporting {r['name']}",
-                    lambda cb: export_character_full(r["id"], out_dir=out_dir, convert_glb=True, log_cb=cb, game_root=self.game_root, export_shaders=export_shaders),
+                    lambda cb: export_character_full(
+                        r["id"], out_dir=out_dir, convert_glb=True, log_cb=cb,
+                        game_root=self.game_root, export_shaders=export_shaders,
+                        blender_toon_shader=toon_blend,
+                    ),
                 )
             elif cat in ("monsters", "npcs", "weapons"):
                 ent_cat = r.get("category_src") if cat == "weapons" else cat
                 self._run_basic_export(
                     f"Exporting {r['name']}",
-                    lambda cb: export_entity_full(r["id"], category=ent_cat, out_dir=out_dir, convert_glb=True, log_cb=cb, game_root=self.game_root, export_shaders=export_shaders),
+                    lambda cb: export_entity_full(
+                        r["id"], category=ent_cat, out_dir=out_dir, convert_glb=True,
+                        log_cb=cb, game_root=self.game_root, export_shaders=export_shaders,
+                        blender_toon_shader=toon_blend,
+                    ),
                 )
             elif cat == "maps":
                 self._run_basic_export(
@@ -4395,6 +4556,13 @@ def launch_gui(root_path: Path):
                     lambda cb: export_scene_map(
                         r["id"], resume=True, workers=cfg.default_worker_count(4),
                         out_dir=out_dir, log_cb=cb, game_root=self.game_root, export_shaders=export_shaders,
+                    ),
+                )
+            elif cat == "vfx":
+                self._run_basic_export(
+                    f"Exporting Effect {r['id']}",
+                    lambda cb: export_vfx_prefab(
+                        r["id"], game_root=self.game_root, out_root=out_dir, log_cb=cb,
                     ),
                 )
             elif cat == "media2d":
@@ -4433,7 +4601,13 @@ def launch_gui(root_path: Path):
                         ),
                     )
             elif cat == "fonts":
-                if r.get("subkind") == "data_pack":
+                sk = r.get("subkind")
+                if sk == "shaders_all":
+                    self._run_basic_export(
+                        "Exporting In-Game Shaders (.shader)",
+                        lambda cb: export_game_shaders(out_dir / "Shaders", game_root=self.game_root, log_cb=cb),
+                    )
+                elif sk == "data_pack":
                     self._run_basic_export(
                         f"Exporting {r['name']}",
                         lambda cb: export_data_pack(r["pack_key"], self.game_root, out_dir, log_cb=cb),
@@ -4446,15 +4620,23 @@ def launch_gui(root_path: Path):
 
         def _basic_export_secondary(self):
             r = self._selected_basic_item()
-            if not r or r.get("is_folder") or r["cat"] not in ("characters", "bangboo", "monsters", "npcs"):
+            if not r or r.get("is_folder") or r["cat"] not in ("characters", "bangboo", "monsters", "npcs", "maps"):
                 return
-            out = QFileDialog.getExistingDirectory(self, "Select Animations Destination", str(cfg.FINAL_ROOT / "Exports"))
+            cat = r["cat"]
+            prompt = "Select Map Lights Destination" if cat == "maps" else "Select Animations Destination"
+            out = QFileDialog.getExistingDirectory(self, prompt, str(cfg.FINAL_ROOT / "Exports"))
             if not out:
                 return
             out_dir = Path(out)
             cfg.record_export_dir(out_dir)
-            cat = r["cat"]
-            if cat in ("characters", "bangboo"):
+            if cat == "maps":
+                glb_p = catalog.find_exported_glb(r["id"], [out_dir, *cfg.get_export_search_roots()])
+                map_dir = glb_p.parent if glb_p is not None else (out_dir / r["id"])
+                self._run_basic_export(
+                    f"Exporting Map Lights: {r['name']}",
+                    lambda cb: export_map_lights(r["id"], map_dir, game_root=self.game_root, log_cb=cb),
+                )
+            elif cat in ("characters", "bangboo"):
                 self._run_basic_export(
                     f"Exporting Animations: {r['name']}",
                     lambda cb: export_character_animations_only(r["id"], self.game_root, out_dir, log_cb=cb),
@@ -4478,13 +4660,44 @@ def launch_gui(root_path: Path):
             out_dir = Path(out)
             cfg.record_export_dir(out_dir)
             export_shaders = self.chk_basic_shaders.isChecked()
+            toon_blend = self.chk_basic_toon_blend.isChecked()
             self._run_basic_export(
                 f"Exporting Family: {r['name']} ({len(mem_ids)} members)",
                 lambda cb: export_character_family(
                     mem_ids, out_dir, convert_glb=True, log_cb=cb,
                     game_root=self.game_root, export_shaders=export_shaders,
+                    blender_toon_shader=toon_blend,
                 ),
             )
+
+        def _basic_export_fx(self):
+            r = self._selected_basic_item()
+            if not r or r.get("is_folder") or r["cat"] not in ("characters", "maps"):
+                return
+            out = QFileDialog.getExistingDirectory(self, "Select FX Destination", str(cfg.FINAL_ROOT))
+            if not out:
+                return
+            out_dir = Path(out)
+            cfg.record_export_dir(out_dir)
+            cat = r["cat"]
+            if cat == "characters":
+                glb_p = catalog.find_exported_glb(r["id"], [out_dir, *cfg.get_export_search_roots()])
+                char_dir = glb_p.parent if glb_p is not None else (out_dir / r["id"])
+                self._run_basic_export(
+                    f"Exporting Character FX: {r['name']}",
+                    lambda cb: export_character_effects(
+                        r["id"], char_dir, game_root=self.game_root, out_root=out_dir, log_cb=cb,
+                    ),
+                )
+            else:
+                glb_p = catalog.find_exported_glb(r["id"], [out_dir, *cfg.get_export_search_roots()])
+                map_dir = glb_p.parent if glb_p is not None else (out_dir / r["id"])
+                self._run_basic_export(
+                    f"Exporting Scene FX: {r['name']}",
+                    lambda cb: export_scene_effects(
+                        r["id"], map_dir, game_root=self.game_root, out_root=out_dir, log_cb=cb,
+                    ),
+                )
 
         def _refresh_current_view(self):
             self._refresh_version_badge()

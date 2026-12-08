@@ -674,6 +674,8 @@ def _blender_convert_chunk(
     anim_dir: Path | None = None,
     save_blend: Path | None = None,
     is_char: bool | None = None,
+    blender_toon_shader: bool = True,
+    glb_in: Path | None = None,
 ) -> int:
     try:
         max_anims = int(os.environ.get("OPENZENLESS_MAX_BAKED_ANIMS", "16"))
@@ -682,12 +684,14 @@ def _blender_convert_chunk(
     cfg_dict = {
         "fbxs": [str(p) for p in fbxs],
         "objs": [str(p) for p in objs],
+        "glb_in": str(glb_in) if glb_in else "",
         "char_dir": str(char_dir),
         "char_name": char_name,
         "out_glb": str(out_glb),
         "save_blend": str(save_blend) if save_blend else "",
         "anim_dir": str(anim_dir) if (anim_dir and anim_dir.is_dir()) else "",
         "is_char": bool(is_char if is_char is not None else char_name.startswith(("Avatar_", "Monster_", "Boss_", "NPC_", "Bangboo_", "Pet_", "Weapon_"))),
+        "blender_toon_shader": bool(blender_toon_shader),
         "mat_to_tex": mat_to_tex,
         "allow_fuzzy": bool(allow_fuzzy_fallback),
         "max_anims": max_anims,
@@ -715,6 +719,8 @@ def _convert_dir_to_glb(
     log_cb=None,
     out_glb: Path | None = None,
     anim_dir: Path | None = None,
+    blender_toon_shader: bool = True,
+    save_map_blend: bool = True,
 ) -> int:
     blender = cfg.find_blender()
     if not blender:
@@ -777,7 +783,7 @@ def _convert_dir_to_glb(
         _emit(log_cb, f"No FBX/OBJ models found in {char_dir}; skipping GLB conversion.")
         return 0
     glb_path = out_glb or (char_dir / f"{char_name}.glb")
-    blend_path = glb_path.with_suffix(".blend") if is_char else None
+    blend_path = glb_path.with_suffix(".blend") if (is_char or save_map_blend) else None
     cab_active = _zzz_cab_map_exists() and bool(fbxs)
     mat_to_tex, _, _ = ({}, [], []) if (cab_active and not is_char and not objs) else resolve_material_textures(char_dir)
     chunk_size = cfg.adaptive_blender_chunk_size()
@@ -787,6 +793,7 @@ def _convert_dir_to_glb(
             blender, char_dir, char_name, fbxs, objs, glb_path, mat_to_tex,
             allow_fuzzy_fallback=(not cab_active or is_char), log_cb=log_cb,
             anim_dir=eff_anim_dir, save_blend=blend_path, is_char=is_char,
+            blender_toon_shader=blender_toon_shader,
         )
     chunks = [fbxs[i : i + chunk_size] for i in range(0, len(fbxs), chunk_size)]
     max_w = min(len(chunks), cfg.adaptive_worker_count("blender", max_workers=4))
@@ -825,7 +832,21 @@ def _convert_dir_to_glb(
             if rc != 0 or not c_glb.is_file():
                 return rc or 1
             chunk_glbs.append(c_glb)
-        return _merge_glbs(chunk_glbs, glb_path, log_cb=log_cb)
+        rc_merge = _merge_glbs(chunk_glbs, glb_path, log_cb=log_cb)
+        if rc_merge == 0 and save_map_blend and blend_path is not None and (char_dir / "scene_lights.json").is_file():
+            try:
+                _emit(log_cb, f"Building lit Blender scene -> {blend_path.name}")
+                rc_bl = _blender_convert_chunk(
+                    blender, char_dir, char_name, [], [], glb_path, {},
+                    allow_fuzzy_fallback=False, log_cb=log_cb,
+                    save_blend=blend_path, is_char=False,
+                    blender_toon_shader=blender_toon_shader, glb_in=glb_path,
+                )
+                if rc_bl != 0:
+                    _emit(log_cb, f"WARN: map .blend creation exited with rc={rc_bl}; GLB remains intact.")
+            except Exception as exc:
+                _emit(log_cb, f"WARN: map .blend creation skipped: {exc}")
+        return rc_merge
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
@@ -1054,6 +1075,7 @@ def _export_oz_entry(
     export_shaders: bool = False,
     fallback_subdir: str = "",
     entity_category: str = "",
+    blender_toon_shader: bool = True,
 ) -> int:
     root = game_root or cfg.GAME_ROOT
     req_blks = collect_entry_required_blks(entry, include_anims=True, include_deps=True)
@@ -1292,10 +1314,13 @@ def _export_oz_entry(
                 log_cb=log_cb,
                 out_glb=dest / f"{matched_name}.glb",
                 anim_dir=dest / "AnimationClip",
+                blender_toon_shader=blender_toon_shader,
             )
             if rc_glb != 0:
                 last_rc = rc_glb
         _organize_character_stage(stage_dir, dest)
+        if export_shaders:
+            _copy_or_extract_material_shaders(dest, root, log_cb=log_cb)
     finally:
         shutil.rmtree(stage_dir, ignore_errors=True)
     return last_rc
@@ -1308,6 +1333,7 @@ def export_character_full(
     log_cb=None,
     game_root: Path | None = None,
     export_shaders: bool = False,
+    blender_toon_shader: bool = True,
 ) -> int:
     oz_chars = load_oz_character_index()
     matched_name = None
@@ -1326,6 +1352,7 @@ def export_character_full(
             game_root=game_root,
             export_shaders=export_shaders,
             fallback_subdir="",
+            blender_toon_shader=blender_toon_shader,
         )
 
     chars = load_character_index()
@@ -1367,7 +1394,10 @@ def export_character_full(
             if rc_anim != 0 and not _EXPORT_CANCEL.is_set():
                 _emit(log_cb, f"WARNING: AnimationClip export returned rc={rc_anim} (some clips could not be decoded).")
             if convert_glb and last_rc == 0 and not _EXPORT_CANCEL.is_set():
-                rc_glb = _convert_dir_to_glb(dest, char_name, log_cb=log_cb, anim_dir=dest / "AnimationClip")
+                rc_glb = _convert_dir_to_glb(
+                    dest, char_name, log_cb=log_cb, anim_dir=dest / "AnimationClip",
+                    blender_toon_shader=blender_toon_shader,
+                )
                 if rc_glb != 0:
                     last_rc = rc_glb
             return last_rc
@@ -1394,6 +1424,7 @@ def export_entity_full(
     log_cb=None,
     game_root: Path | None = None,
     export_shaders: bool = False,
+    blender_toon_shader: bool = True,
 ) -> int:
     """Export any OZ indexed 3D entity (Monster, NPC, Weapon, Prop, or Character/Bangboo)."""
     cat_low = (category or "").strip().lower()
@@ -1401,6 +1432,7 @@ def export_entity_full(
         return export_character_full(
             entity_id, out_dir=out_dir, convert_glb=convert_glb,
             log_cb=log_cb, game_root=game_root, export_shaders=export_shaders,
+            blender_toon_shader=blender_toon_shader,
         )
     ents = load_oz_entities_index()
     search_cats = [cat_low] if cat_low in ents else ["monsters", "npcs", "weapons", "props"]
@@ -1419,10 +1451,12 @@ def export_entity_full(
                 export_shaders=export_shaders,
                 fallback_subdir=_ENTITY_SUBDIR_MAP.get(ck, ""),
                 entity_category=ck,
+                blender_toon_shader=blender_toon_shader,
             )
     return export_character_full(
         entity_id, out_dir=out_dir, convert_glb=convert_glb,
         log_cb=log_cb, game_root=game_root, export_shaders=export_shaders,
+        blender_toon_shader=blender_toon_shader,
     )
 
 
@@ -1433,6 +1467,7 @@ def export_character_family(
     log_cb=None,
     game_root: Path | None = None,
     export_shaders: bool = False,
+    blender_toon_shader: bool = True,
 ) -> int:
     """Export every member (base + skins + alt forms + companions) in a character family."""
     clean_ids = [m for m in dict.fromkeys(member_ids) if m]
@@ -1448,6 +1483,7 @@ def export_character_family(
             rc = export_character_full(
                 cid, out_dir=out_dir, convert_glb=convert_glb,
                 log_cb=log_cb, game_root=game_root, export_shaders=export_shaders,
+                blender_toon_shader=blender_toon_shader,
             )
         except Exception as exc:
             _emit(log_cb, f"[ERROR] Family member {cid} failed: {exc}")
@@ -1799,10 +1835,18 @@ def export_scene_map(
 
                 if _EXPORT_CANCEL.is_set():
                     return 130
+                try:
+                    from . import lighting
+
+                    lighting.extract_map_lights(sname, dest, game_root=root, log_cb=_safe_log)
+                except Exception as exc:
+                    _emit(_safe_log, f"WARN map lighting extract skipped for {sname}: {exc}")
                 if rc == 0 or list(dest.rglob("*.fbx")):
                     rc_glb = _convert_dir_to_glb(dest, sname, log_cb=_safe_log)
                     if rc_glb != 0:
                         rc = rc_glb
+                if export_shaders:
+                    _copy_or_extract_material_shaders(dest, root, log_cb=_safe_log)
                 return rc
 
             last_rc = 0
@@ -2603,3 +2647,232 @@ def export_full_game(
         return 1
     _emit(log_cb, f"=== Full Export Complete{' (with warnings/errors)' if had_errors else ''} ===")
     return 1 if had_errors else 0
+
+
+def export_vfx_prefab(
+    eff_name: str,
+    game_root: Path | None = None,
+    out_root: Path | None = None,
+    force: bool = False,
+    log_cb=None,
+) -> int:
+    """Export a single `Eff_*` prefab into `<out_root>/Effects/<name>/vfx_bundle.json`."""
+    from . import vfx
+
+    out = vfx.export_vfx_prefab(
+        eff_name, game_root=game_root, out_root=out_root, force=force, log_cb=log_cb
+    )
+    return 0 if out is not None and out.is_file() else 1
+
+
+def export_character_effects(
+    char_name: str,
+    char_dir: Path,
+    game_root: Path | None = None,
+    out_root: Path | None = None,
+    max_effects: int = 24,
+    log_cb=None,
+) -> int:
+    """Extract character AnimatorEventPattern triggers and VFX bundles into `char_dir/effect_events.json`."""
+    from . import vfx
+
+    out = vfx.export_character_effects(
+        char_name,
+        char_dir,
+        game_root=game_root,
+        out_root=out_root,
+        max_effects=max_effects,
+        log_cb=log_cb,
+    )
+    return 0 if out is not None and out.is_file() else 1
+
+
+def export_scene_effects(
+    map_name: str,
+    map_dir: Path,
+    game_root: Path | None = None,
+    out_root: Path | None = None,
+    max_effects: int = 16,
+    log_cb=None,
+) -> int:
+    """Extract ambient `Eff_*` VFX prefabs for a map into `map_dir/scene_effects.json`."""
+    from . import vfx
+
+    out = vfx.export_scene_effects(
+        map_name,
+        map_dir,
+        game_root=game_root,
+        out_root=out_root,
+        max_effects=max_effects,
+        log_cb=log_cb,
+    )
+    return 0 if out is not None and out.is_file() else 1
+
+
+def _copy_or_extract_material_shaders(
+    asset_dir: Path,
+    game_root: Path | None = None,
+    log_cb=None,
+) -> int:
+    """Copy matching cached `.shader` sources referenced by exported Material JSONs into `<asset_dir>/Shader`."""
+    _ = game_root
+    asset_dir = Path(asset_dir)
+    if not asset_dir.is_dir():
+        return 0
+    shader_refs: set[str] = set()
+    for jf in asset_dir.rglob("*.json"):
+        if jf.name.lower() in ("shaders_index.json", "scene_lights.json", "effect_events.json", "scene_effects.json"):
+            continue
+        try:
+            doc = json.loads(jf.read_text(encoding="utf-8", errors="ignore"))
+        except Exception:
+            continue
+        if not isinstance(doc, dict):
+            continue
+        sh_obj = doc.get("m_Shader")
+        if isinstance(sh_obj, dict):
+            nm = str(sh_obj.get("Name") or sh_obj.get("m_Name") or "").strip()
+            if nm and not nm.startswith("Hidden/"):
+                shader_refs.add(nm)
+    if not shader_refs:
+        return 0
+
+    cand_dirs: list[Path] = []
+    for gr in cfg.get_export_search_roots():
+        sd = gr / "Shaders"
+        if sd.is_dir():
+            cand_dirs.append(sd)
+    sh_by_stem: dict[str, Path] = {}
+    for sd in cand_dirs:
+        for sp in sd.rglob("*.shader"):
+            sh_by_stem.setdefault(sp.stem.lower(), sp)
+
+    if not sh_by_stem:
+        _emit(
+            log_cb,
+            f"Note: {len(shader_refs)} shader(s) referenced in materials; extract full cache via Fonts & Game Data -> In-Game Shaders (.shader).",
+        )
+        return 0
+
+    out_sd = asset_dir / "Shader"
+    copied = 0
+    for nm in sorted(shader_refs):
+        san = re.sub(r"[^A-Za-z0-9_.-]+", "_", nm).strip("_").lower()
+        tail = nm.rsplit("/", 1)[-1].lower()
+        hit = sh_by_stem.get(san) or sh_by_stem.get(tail)
+        if hit is None:
+            hit = next((p for st, p in sh_by_stem.items() if san in st or st.endswith(f"_{tail}")), None)
+        if hit is not None and hit.is_file():
+            out_sd.mkdir(parents=True, exist_ok=True)
+            dst = out_sd / hit.name
+            if not dst.exists():
+                shutil.copy2(hit, dst)
+            copied += 1
+    if copied:
+        _emit(log_cb, f"Matched {copied}/{len(shader_refs)} referenced .shader source(s) -> {out_sd}")
+    return copied
+
+
+def export_map_lights(
+    map_name: str,
+    map_dir: Path,
+    game_root: Path | None = None,
+    max_lights: int = 512,
+    log_cb=None,
+) -> int:
+    """Extract Unity Light & RenderSettings data for a map into `<map_dir>/scene_lights.json`."""
+    from . import lighting
+
+    out = lighting.extract_map_lights(
+        map_name,
+        map_dir,
+        game_root=game_root,
+        max_lights=max_lights,
+        log_cb=log_cb,
+    )
+    return 0 if out is not None and out.is_file() else 1
+
+
+def export_game_shaders(
+    out_dir: Path,
+    game_root: Path | None = None,
+    shader_filter: str = "",
+    log_cb=None,
+) -> int:
+    """Batch-export decompiled Unity `.shader` files across indexed shader blocks into `<out_dir>/Shaders`."""
+    if not cfg.can_run_cli():
+        raise FileNotFoundError(
+            "AnimeStudio.CLI.exe or runtime is unavailable. Open Tools & Dependencies (or run `openzenless setup-tools`)."
+        )
+    root = Path(game_root) if game_root else cfg.GAME_ROOT
+    blk_refs: list[str] = list(load_shader_blocks())
+    rec_p = cfg.CACHE_DIR / "asset_map" / "oz_index_records.jsonl"
+    if rec_p.is_file():
+        try:
+            with rec_p.open("r", encoding="utf-8", errors="ignore") as f:
+                for line in f:
+                    if '"Shader"' not in line:
+                        continue
+                    try:
+                        rec = json.loads(line)
+                    except Exception:
+                        continue
+                    if rec.get("type") == "Shader" and rec.get("blk"):
+                        blk_refs.append(str(rec["blk"]))
+        except OSError:
+            pass
+
+    resolved = _resolve_unique_blks(root, blk_refs)
+    if not resolved:
+        _emit(log_cb, "No local Shader .blk files found to extract.")
+        return 1
+
+    # Smallest blocks first so shader extraction yields quick progress
+    resolved.sort(key=lambda p: p.stat().st_size if p.is_file() else 0)
+    dest_base = Path(out_dir)
+    dest = dest_base if dest_base.name.lower() == "shaders" else (dest_base / "Shaders")
+    dest.mkdir(parents=True, exist_ok=True)
+    _emit(log_cb, f"Extracting in-game Shaders across {len(resolved)} .blk(s) -> {dest}")
+
+    chunk_size = 6
+    name_pat = re.escape(shader_filter.strip()) if shader_filter.strip() else ""
+    for i in range(0, len(resolved), chunk_size):
+        if _EXPORT_CANCEL.is_set():
+            return 130
+        batch = resolved[i : i + chunk_size]
+        _emit(log_cb, f"Shader batch {i // chunk_size + 1}/{(len(resolved) + chunk_size - 1) // chunk_size} ({len(batch)} .blk)...")
+        export_blks_batch(
+            batch,
+            dest,
+            types=["Shader"],
+            export_mode="Convert",
+            name_filter=name_pat,
+            log_cb=log_cb,
+            use_cab_map=False,
+            group_assets="ByType",
+            skip_animations=True,
+        )
+
+    shader_files = sorted(dest.rglob("*.shader"))
+    index_entries: list[dict] = []
+    hdr_re = re.compile(r'^\s*Shader\s+"([^"]+)"', re.MULTILINE)
+    pass_re = re.compile(r'^\s*Name\s+"([^"]+)"', re.MULTILINE)
+    for sp in shader_files:
+        try:
+            txt = sp.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            txt = ""
+        m_sh = hdr_re.search(txt[:4000])
+        passes = pass_re.findall(txt[:32000])
+        index_entries.append({
+            "file": str(sp.relative_to(dest)),
+            "shader": m_sh.group(1) if m_sh else sp.stem,
+            "passes": list(dict.fromkeys(passes)),
+            "size": sp.stat().st_size if sp.is_file() else 0,
+        })
+    (dest / "shaders_index.json").write_text(
+        json.dumps({"count": len(index_entries), "shaders": index_entries}, indent=2),
+        encoding="utf-8",
+    )
+    _emit(log_cb, f"Exported {len(shader_files)} .shader file(s) -> {dest}")
+    return 0 if shader_files else 1

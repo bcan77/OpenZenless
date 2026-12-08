@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json as _json
+import math as _bmath
 import os
 import re as _re
 import sys
@@ -10,7 +11,7 @@ from pathlib import Path as _Path
 
 import bpy
 import numpy as _np
-from mathutils import Quaternion as _Quat, Vector as _Vec
+from mathutils import Matrix as _Mat, Quaternion as _Quat, Vector as _Vec
 
 
 def _load_blender_cfg() -> dict:
@@ -118,17 +119,285 @@ def _fbx_import_call(fp, global_scale=None, auto_orient=False):
         pass
     bpy.ops.import_scene.fbx(**kw)
 
-fbxs = _CFG['fbxs']
-objs = _CFG['objs']
-_char_dir = _CFG['char_dir']
-_char_name = _CFG['char_name']
-_out_glb = _CFG['out_glb']
-_save_blend = _CFG['save_blend']
-_anim_dir = _CFG['anim_dir']
-_is_char_dir = bool(_CFG['is_char'])
-_mat_to_tex = _CFG['mat_to_tex']
-_allow_fuzzy_base = bool(_CFG['allow_fuzzy'])
+fbxs = _CFG.get('fbxs') or []
+objs = _CFG.get('objs') or []
+_glb_in = _CFG.get('glb_in', '')
+_char_dir = _CFG.get('char_dir', '')
+_char_name = _CFG.get('char_name', '')
+_out_glb = _CFG.get('out_glb', '')
+_save_blend = _CFG.get('save_blend', '')
+_anim_dir = _CFG.get('anim_dir', '')
+_is_char_dir = bool(_CFG.get('is_char', False))
+_use_toon_blend = bool(_CFG.get('blender_toon_shader', True))
+_mat_to_tex = _CFG.get('mat_to_tex') or {}
+_allow_fuzzy_base = bool(_CFG.get('allow_fuzzy', False))
 _max_anims = int(_CFG.get('max_anims', 32))
+
+
+def _organize_bone_collections(arm_obj):
+    """Group armature bones into clean Body / Face / Hair & Cloth / Weapons / Helpers collections."""
+    if arm_obj is None or not getattr(arm_obj, 'data', None):
+        return
+    arm = arm_obj.data
+    if not hasattr(arm, 'collections'):
+        return
+    cols = {}
+    for _cname in ('Body', 'Face', 'Hair & Cloth', 'Weapons', 'Helpers'):
+        cols[_cname] = arm.collections.get(_cname) or arm.collections.new(_cname)
+    for _b in arm.bones:
+        _bl = _b.name.lower()
+        if any(k in _bl for k in ('collider', 'camerabasepoint', 'hairshadow', '_lod', 'weaponstartpoint', 'branch_04_center', 'normal_03_origin')):
+            _tgt = cols['Helpers']
+        elif any(k in _bl for k in ('weapon', 'wis_', 'wp_', 'sword', 'blade', 'scabbard', 'gun')):
+            _tgt = cols['Weapons']
+        elif any(k in _bl for k in ('face', 'eye', 'brow', 'ebr', 'mouth', 'mth', 'lip', 'cheek', 'tongue', 'jaw', 'ear')):
+            _tgt = cols['Face']
+        elif any(k in _bl for k in ('hair', 'skirt', 'cloth', 'ribbon', 'cape', 'coat', 'sleeve', 'tail', 'tie', 'scarf', 'ponytail', 'ahoge')):
+            _tgt = cols['Hair & Cloth']
+        else:
+            _tgt = cols['Body']
+        _tgt.assign(_b)
+    try:
+        cols['Helpers'].is_visible = False
+    except Exception:
+        pass
+
+
+def _get_or_create_zzz_toon_group():
+    """Build a reusable ZZZ_Toon_Shader node group mixing Principled PBR with crisp Eevee cel shading."""
+    ng = bpy.data.node_groups.get('ZZZ_Toon_Shader')
+    if ng is not None:
+        return ng
+    ng = bpy.data.node_groups.new('ZZZ_Toon_Shader', 'ShaderNodeTree')
+    if hasattr(ng, 'interface'):
+        ng.interface.new_socket(name='Base Color', in_out='INPUT', socket_type='NodeSocketColor').default_value = (1.0, 1.0, 1.0, 1.0)
+        ng.interface.new_socket(name='Normal', in_out='INPUT', socket_type='NodeSocketVector')
+        ng.interface.new_socket(name='Emission Color', in_out='INPUT', socket_type='NodeSocketColor').default_value = (0.0, 0.0, 0.0, 1.0)
+        _es_in = ng.interface.new_socket(name='Emission Strength', in_out='INPUT', socket_type='NodeSocketFloat')
+        _es_in.default_value = 0.0
+        _es_in.min_value = 0.0
+        _tm_in = ng.interface.new_socket(name='Toon Mix', in_out='INPUT', socket_type='NodeSocketFloat')
+        _tm_in.default_value = 0.85
+        _tm_in.min_value = 0.0
+        _tm_in.max_value = 1.0
+        ng.interface.new_socket(name='BSDF', in_out='OUTPUT', socket_type='NodeSocketShader')
+    else:
+        ng.inputs.new('NodeSocketColor', 'Base Color').default_value = (1.0, 1.0, 1.0, 1.0)
+        ng.inputs.new('NodeSocketVector', 'Normal')
+        ng.inputs.new('NodeSocketColor', 'Emission Color').default_value = (0.0, 0.0, 0.0, 1.0)
+        ng.inputs.new('NodeSocketFloat', 'Emission Strength').default_value = 0.0
+        ng.inputs.new('NodeSocketFloat', 'Toon Mix').default_value = 0.85
+        ng.outputs.new('NodeSocketShader', 'BSDF')
+
+    nodes = ng.nodes
+    links = ng.links
+    n_in = nodes.new('NodeGroupInput')
+    n_out = nodes.new('NodeGroupOutput')
+    n_diff = nodes.new('ShaderNodeBsdfDiffuse')
+    n_s2rgb = nodes.new('ShaderNodeShaderToRGB')
+    n_ramp = nodes.new('ShaderNodeValToRGB')
+    n_ramp.color_ramp.elements[0].position = 0.36
+    n_ramp.color_ramp.elements[0].color = (0.68, 0.66, 0.74, 1.0)
+    n_ramp.color_ramp.elements[1].position = 0.42
+    n_ramp.color_ramp.elements[1].color = (1.0, 1.0, 1.0, 1.0)
+    n_mul = nodes.new('ShaderNodeMix')
+    n_mul.data_type = 'RGBA'
+    n_mul.blend_type = 'MULTIPLY'
+    n_mul.inputs[0].default_value = 1.0
+
+    # Subtle Fresnel rim tint on cel pass
+    n_fres = nodes.new('ShaderNodeLayerWeight')
+    n_fres.inputs['Blend'].default_value = 0.25
+    n_rim_ramp = nodes.new('ShaderNodeValToRGB')
+    n_rim_ramp.color_ramp.elements[0].position = 0.74
+    n_rim_ramp.color_ramp.elements[0].color = (0.0, 0.0, 0.0, 1.0)
+    n_rim_ramp.color_ramp.elements[1].position = 0.86
+    n_rim_ramp.color_ramp.elements[1].color = (0.14, 0.16, 0.22, 1.0)
+    n_add_rim = nodes.new('ShaderNodeMix')
+    n_add_rim.data_type = 'RGBA'
+    n_add_rim.blend_type = 'ADD'
+    n_add_rim.inputs[0].default_value = 1.0
+
+    n_toon_em = nodes.new('ShaderNodeEmission')
+    n_toon_em.inputs['Strength'].default_value = 1.0
+    n_princ = nodes.new('ShaderNodeBsdfPrincipled')
+    n_princ.inputs['Roughness'].default_value = 0.65
+    n_mix_sh = nodes.new('ShaderNodeMixShader')
+    n_glow_em = nodes.new('ShaderNodeEmission')
+    n_add_sh = nodes.new('ShaderNodeAddShader')
+
+    links.new(n_in.outputs['Normal'], n_diff.inputs['Normal'])
+    links.new(n_in.outputs['Normal'], n_princ.inputs['Normal'])
+    links.new(n_in.outputs['Base Color'], n_princ.inputs['Base Color'])
+    links.new(n_diff.outputs['BSDF'], n_s2rgb.inputs['Shader'])
+    links.new(n_s2rgb.outputs['Color'], n_ramp.inputs['Fac'])
+    links.new(n_in.outputs['Base Color'], n_mul.inputs[6])
+    links.new(n_ramp.outputs['Color'], n_mul.inputs[7])
+    links.new(n_fres.outputs['Fresnel'], n_rim_ramp.inputs['Fac'])
+    links.new(n_mul.outputs[2], n_add_rim.inputs[6])
+    links.new(n_rim_ramp.outputs['Color'], n_add_rim.inputs[7])
+    links.new(n_add_rim.outputs[2], n_toon_em.inputs['Color'])
+
+    links.new(n_in.outputs['Toon Mix'], n_mix_sh.inputs['Fac'])
+    links.new(n_princ.outputs['BSDF'], n_mix_sh.inputs[1])
+    links.new(n_toon_em.outputs['Emission'], n_mix_sh.inputs[2])
+
+    links.new(n_in.outputs['Emission Color'], n_glow_em.inputs['Color'])
+    links.new(n_in.outputs['Emission Strength'], n_glow_em.inputs['Strength'])
+    links.new(n_mix_sh.outputs['Shader'], n_add_sh.inputs[0])
+    links.new(n_glow_em.outputs['Emission'], n_add_sh.inputs[1])
+    links.new(n_add_sh.outputs['Shader'], n_out.inputs['BSDF'])
+    return ng
+
+
+def _apply_zzz_toon_shader_to_blend():
+    """Wrap character materials with `ZZZ_Toon_Shader` inside `.blend` while preserving alpha & maps."""
+    ng = _get_or_create_zzz_toon_group()
+    wrapped = 0
+    for mat in bpy.data.materials:
+        if not _mat_nodes_ok(mat):
+            continue
+        nt = mat.node_tree
+        bsdf = next((n for n in nt.nodes if n.type == 'BSDF_PRINCIPLED'), None)
+        out_nd = next((n for n in nt.nodes if n.type == 'OUTPUT_MATERIAL'), None)
+        if bsdf is None or out_nd is None:
+            continue
+        if any(n.type == 'GROUP' and n.node_tree == ng for n in nt.nodes):
+            continue
+        # Leave explicit semi-transparent glass/FX blends on Principled BSDF
+        if getattr(mat, 'blend_method', '') == 'BLEND' or (bsdf.inputs['Alpha'].is_linked and any(
+            getattr(lk.from_node, 'type', '') != 'MATH' for lk in bsdf.inputs['Alpha'].links
+        )):
+            continue
+        grp = nt.nodes.new('ShaderNodeGroup')
+        grp.node_tree = ng
+        if bsdf.inputs['Base Color'].is_linked:
+            nt.links.new(bsdf.inputs['Base Color'].links[0].from_socket, grp.inputs['Base Color'])
+        else:
+            grp.inputs['Base Color'].default_value = tuple(bsdf.inputs['Base Color'].default_value)
+        if 'Normal' in bsdf.inputs and bsdf.inputs['Normal'].is_linked:
+            nt.links.new(bsdf.inputs['Normal'].links[0].from_socket, grp.inputs['Normal'])
+        if 'Emission Color' in bsdf.inputs:
+            if bsdf.inputs['Emission Color'].is_linked:
+                nt.links.new(bsdf.inputs['Emission Color'].links[0].from_socket, grp.inputs['Emission Color'])
+            else:
+                grp.inputs['Emission Color'].default_value = tuple(bsdf.inputs['Emission Color'].default_value)
+        if 'Emission Strength' in bsdf.inputs:
+            grp.inputs['Emission Strength'].default_value = float(bsdf.inputs['Emission Strength'].default_value)
+        nt.links.new(grp.outputs['BSDF'], out_nd.inputs['Surface'])
+        wrapped += 1
+    if wrapped:
+        print(f'Applied ZZZ_Toon_Shader node group to {wrapped} Blender material(s)', flush=True)
+
+
+def _apply_scene_lights_and_world(base_dir):
+    """Spawn Blender Sun/Point/Spot lights and World ambient lighting from `scene_lights.json`."""
+    sl_path = ''
+    for _cand_dir in (base_dir, os.path.dirname(_out_glb) if _out_glb else '', os.path.dirname(_save_blend) if _save_blend else ''):
+        if _cand_dir:
+            _cp = os.path.join(_cand_dir, 'scene_lights.json')
+            if os.path.isfile(_cp):
+                sl_path = _cp
+                break
+    if not sl_path:
+        return 0
+    try:
+        with open(sl_path, 'r', encoding='utf-8') as _fh:
+            doc = _json.load(_fh)
+    except Exception:
+        return 0
+
+    # Measure scene extent in Blender so Unity meter coordinates snap to 0.01 vs 1.0 accurately
+    bmin = _Vec((1e9, 1e9, 1e9))
+    bmax = _Vec((-1e9, -1e9, -1e9))
+    has_mesh = False
+    for o in bpy.data.objects:
+        if o.type == 'MESH' and o.bound_box:
+            has_mesh = True
+            for corner in o.bound_box:
+                wc = o.matrix_world @ _Vec(corner)
+                for k in range(3):
+                    if wc[k] < bmin[k]: bmin[k] = wc[k]
+                    if wc[k] > bmax[k]: bmax[k] = wc[k]
+    sc_rad = (bmax - bmin).length * 0.5 if has_mesh else 10.0
+    lt_rad = float(((doc.get('bounds') or {}).get('radius')) or 1.0)
+    scale = 1.0
+    if lt_rad > 5.0 and 0.002 < (sc_rad / lt_rad) < 0.08:
+        scale = 0.01
+
+    col_lights = bpy.data.collections.get('Scene_Lights') or bpy.data.collections.new('Scene_Lights')
+    if col_lights.name not in bpy.context.scene.collection.children:
+        bpy.context.scene.collection.children.link(col_lights)
+
+    spawned = 0
+    for idx, dl in enumerate(doc.get('directional') or ()):
+        ldata = bpy.data.lights.new(name=f'ZZZ_Sun_{idx}', type='SUN')
+        lcol = dl.get('color') or [1.0, 0.96, 0.9]
+        ldata.color = (float(lcol[0]), float(lcol[1]), float(lcol[2]))
+        ldata.energy = max(0.5, min(8.0, float(dl.get('intensity') or 2.0) * 1.6))
+        lobj = bpy.data.objects.new(name=ldata.name, object_data=ldata)
+        col_lights.objects.link(lobj)
+        d = dl.get('dir') or [0.3, -0.8, 0.4]
+        # glTF (gx, gy, gz) -> Blender Z-up (gx, -gz, gy)
+        bdir = _Vec((float(d[0]), -float(d[2]), float(d[1])))
+        if bdir.length > 1e-5:
+            lobj.rotation_euler = bdir.to_track_quat('-Z', 'Y').to_euler()
+        spawned += 1
+
+    for idx, lt in enumerate((doc.get('lights') or ())[:160]):
+        ltype = 'SPOT' if lt.get('type') == 'spot' else 'POINT'
+        ldata = bpy.data.lights.new(name=f'ZZZ_{ltype}_{idx:03d}', type=ltype)
+        lcol = lt.get('color') or [1.0, 0.95, 0.88]
+        ldata.color = (float(lcol[0]), float(lcol[1]), float(lcol[2]))
+        inten = float(lt.get('intensity') or 1.0)
+        rng = float(lt.get('range') or 4.0) * scale
+        ldata.energy = max(1.0, min(5000.0, inten * (20.0 if scale >= 0.5 else 0.35) * max(1.0, rng)))
+        if hasattr(ldata, 'shadow_soft_size'):
+            ldata.shadow_soft_size = max(0.02, 0.15 * scale)
+        if ltype == 'SPOT':
+            ldata.spot_size = _bmath.radians(max(10.0, min(165.0, float(lt.get('spot_angle') or 60.0))))
+            ldata.spot_blend = 0.35
+        lobj = bpy.data.objects.new(name=ldata.name, object_data=ldata)
+        col_lights.objects.link(lobj)
+        p = lt.get('pos') or [0.0, 0.0, 0.0]
+        lobj.location = (float(p[0]) * scale, -float(p[2]) * scale, float(p[1]) * scale)
+        if ltype == 'SPOT':
+            d = lt.get('dir') or [0.0, -1.0, 0.0]
+            bdir = _Vec((float(d[0]), -float(d[2]), float(d[1])))
+            if bdir.length > 1e-5:
+                lobj.rotation_euler = bdir.to_track_quat('-Z', 'Y').to_euler()
+        spawned += 1
+
+    rs = doc.get('render_settings') or {}
+    amb = rs.get('ambient_sky') or [0.55, 0.62, 0.75]
+    world = bpy.context.scene.world or bpy.data.worlds.new('ZZZ_World')
+    bpy.context.scene.world = world
+    if hasattr(world, 'node_tree') or hasattr(world, 'use_nodes'):
+        if hasattr(world, 'use_nodes'):
+            world.use_nodes = True
+        wt = world.node_tree
+        if wt:
+            bg = next((n for n in wt.nodes if n.type == 'BACKGROUND'), None)
+            if bg is not None:
+                bg.inputs[0].default_value = (float(amb[0]), float(amb[1]), float(amb[2]), 1.0)
+                bg.inputs[1].default_value = 0.35
+
+    print(f'Spawned {spawned} Blender lights (scale={scale}) from {sl_path}', flush=True)
+    return spawned
+
+
+if _glb_in and os.path.isfile(_glb_in) and not fbxs and not objs:
+    bpy.ops.import_scene.gltf(filepath=_glb_in)
+    _apply_scene_lights_and_world(_char_dir)
+    if _save_blend:
+        try:
+            bpy.ops.file.pack_all()
+        except Exception as _pe:
+            print(f'WARN pack_all: {_pe}', flush=True)
+        bpy.ops.wm.save_as_mainfile(filepath=_save_blend, compress=True)
+        print(f'Saved pre-lit Blender map -> {_save_blend}', flush=True)
+    sys.stdout.flush()
+    os._exit(0)
 
 _obj_import_rank = {}
 def _import_fbx(fp, rank=0):
@@ -316,6 +585,42 @@ if _is_char_dir:
         # Rebind every mesh to _master_arm and clean .001 vertex groups
         _master_bone_names = set(_master_arm.data.bones.keys())
         _char_meshes = [o for o in bpy.data.objects if o.type == 'MESH' and o.data]
+        bpy.context.view_layer.update()
+        for _mo in _char_meshes:
+            _par = _mo.parent
+            if (
+                _par is not None
+                and _par.type == 'ARMATURE'
+                and _par.parent is not None
+                and len(_mo.vertex_groups) > 0
+                and len(_mo.data.vertices) > 0
+            ):
+                _mpi = _mo.matrix_parent_inverse
+                _mpi_err = sum(
+                    abs(_mpi[_r][_c] - (1.0 if _r == _c else 0.0))
+                    for _r in range(4)
+                    for _c in range(4)
+                )
+                if _mpi_err > 1e-3:
+                    _vg_clean = {_re.sub(r'\.[0-9]+$', '', _vg.name) for _vg in _mo.vertex_groups}
+                    _matched_b = [
+                        _b for _b in _par.data.bones
+                        if _re.sub(r'\.[0-9]+$', '', _b.name) in _vg_clean
+                    ] or list(_par.data.bones)
+                    if _matched_b:
+                        _bctr = sum((_par.matrix_world @ _b.head_local for _b in _matched_b), _Vec((0.0, 0.0, 0.0))) / len(_matched_b)
+                        _bb_pts = [_Vec(_c) for _c in _mo.bound_box]
+                        _lctr = sum(_bb_pts, _Vec((0.0, 0.0, 0.0))) / len(_bb_pts)
+                        _d_cur = ((_mo.matrix_world @ _lctr) - _bctr).length
+                        _d_fix = (((_par.matrix_world @ _mo.matrix_basis) @ _lctr) - _bctr).length
+                        if _d_fix < _d_cur:
+                            _mo.matrix_parent_inverse = _Mat.Identity(4)
+                            bpy.context.view_layer.update()
+                            print(
+                                f'Fixed nested-armature matrix_parent_inverse on {_mo.name}: '
+                                f'bone dist {_d_cur:.3f} -> {_d_fix:.3f}',
+                                flush=True,
+                            )
         for _mo in _char_meshes:
             _mw = _mo.matrix_world.copy()
             if _mo.parent != _master_arm:
@@ -484,9 +789,11 @@ for _p in _all_pngs:
 
 _mat_diff_json = dict(_mat_to_tex)
 _mat_norm_json = {}
+_mat_emis_json = {}
 _mat_meta_json = {}
 _DIFF_SLOTS = ('_MainTex', '_BaseMap', '_BaseColorMap', '_Diffuse', '_Albedo', '_MainTex0', '_BaseColor', '_ColorMap')
 _NORM_SLOTS = ('_LightTex', '_BumpMap', '_NormalMap', '_NormalTex', '_Normal')
+_EMIS_SLOTS = ('_EmissionMap', '_EmissiveTex', '_EmissiveMap', '_GlowTex', '_EmitTex')
 for _mp in _all_mat_jsons:
     try:
         _md = _json.loads(_mp.read_text(encoding='utf-8', errors='ignore'))
@@ -495,6 +802,7 @@ for _mp in _all_mat_jsons:
     _sp = _md.get('m_SavedProperties') or {}
     _tenv = _sp.get('m_TexEnvs') or {}
     _fl = _sp.get('m_Floats') or {}
+    _cols = _sp.get('m_Colors') or {}
     _sh = str(((_md.get('m_Shader') or {}).get('Name')) or '').lower()
     _mkeys = [_mp.stem.lower()]
     if _md.get('m_Name'):
@@ -522,6 +830,16 @@ for _mp in _all_mat_jsons:
             _mt_bl = (_bl_entry.get('m_Texture') or {}) if isinstance(_bl_entry, dict) else {}
             if isinstance(_mt_bl, dict) and (_mt_bl.get('Name') or '').strip() and not _mt_bl.get('IsNull', False):
                 _blinds_tex = (_mt_bl.get('Name') or '').strip().lower()
+        _em_col = None
+        if isinstance(_cols, dict):
+            for _ec_k in ('_EmissionColor', '_EmissiveColor', '_GlowColor'):
+                _ec_v = _cols.get(_ec_k)
+                if isinstance(_ec_v, dict) and all(c in _ec_v for c in ('r', 'g', 'b')):
+                    _er, _eg, _eb = float(_ec_v['r']), float(_ec_v['g']), float(_ec_v['b'])
+                    if max(_er, _eg, _eb) > 0.05:
+                        _em_col = [min(1.0, max(0.0, _er)), min(1.0, max(0.0, _eg)), min(1.0, max(0.0, _eb))]
+                        break
+        _em_str = float(_fl.get('_EmissionIntensity') or _fl.get('_EmissionStrength') or _fl.get('_BloomFactor') or 0.0)
         _meta_rec = {
             'shader': _sh,
             'alpha_clip': _raw_clip,
@@ -532,6 +850,8 @@ for _mp in _all_mat_jsons:
             'smoothness': _smoothness,
             'has_metallic_map': _has_metal_map,
             'blinds_tex': _blinds_tex,
+            'emissive_color': _em_col,
+            'emissive_strength': _em_str,
         }
         for _mk in _mkeys:
             _mat_meta_json.setdefault(_mk, _meta_rec)
@@ -559,6 +879,15 @@ for _mp in _all_mat_jsons:
                     continue
                 for _mk in _mkeys:
                     _mat_norm_json.setdefault(_mk, _tn)
+                break
+    for _sl in _EMIS_SLOTS:
+        _tv = _tenv.get(_sl)
+        if isinstance(_tv, dict):
+            _mt = _tv.get('m_Texture') or {}
+            _tn = (_mt.get('Name') or '').strip().lower()
+            if _tn and not _mt.get('IsNull', False):
+                for _mk in _mkeys:
+                    _mat_emis_json.setdefault(_mk, _tn)
                 break
 
 _allow_fuzzy = _allow_fuzzy_base or _imported_objs
@@ -906,8 +1235,8 @@ for mat in bpy.data.materials:
             _bn.image = _new_win_img
             base_img = _new_win_img
 
-    # Wire tangent Normal map on rigged characters/entities (or keep existing normal links)
-    if _is_char_dir and bsdf and 'Normal' in bsdf.inputs:
+    # Wire tangent Normal map on rigged characters/entities and chrome `lit_specialspec` map props (e.g. statues)
+    if (_is_char_dir or (_gm is not None and 'lit_specialspec' in (_gm.get('shader') or ''))) and bsdf and 'Normal' in bsdf.inputs:
         _nfp = _find_normal_png(mat.name, base_img)
         if _nfp:
             _nimg = _norm_img_cache.get(_nfp)
@@ -970,7 +1299,37 @@ for mat in bpy.data.materials:
                 bsdf.inputs[_sp_k].default_value = _spec
     if bsdf and 'Emission Color' in bsdf.inputs and not bsdf.inputs['Emission Color'].is_linked:
         _ec = bsdf.inputs['Emission Color'].default_value
-        if bsdf.inputs['Base Color'].is_linked or max(float(_ec[0]), float(_ec[1]), float(_ec[2])) <= 0.02:
+        _em_tex_fp = None
+        _ml_clean = _re.sub(r'\.[0-9]+$', '', mat.name.lower())
+        for _ck in (_ml_clean, 'mat_' + _ml_clean):
+            _ehit = _mat_emis_json.get(_ck)
+            if _ehit and _ehit in _png_by_stem:
+                _em_tex_fp = _png_by_stem[_ehit]
+                break
+        if _em_tex_fp is None and base_img is not None:
+            _bfp = getattr(base_img, 'filepath', '') or base_img.name
+            _bst = _re.sub(r'\.[0-9]+$', '', os.path.splitext(os.path.basename(_bfp))[0].lower())
+            _e_cand = _re.sub(r'_(?:d|diff|diffuse|albedo)$', '_e', _bst) if _bst.endswith(('_d', '_diff', '_diffuse', '_albedo')) else (_bst + '_e')
+            if _e_cand in _png_by_stem:
+                _em_tex_fp = _png_by_stem[_e_cand]
+        _is_neon_mat = any(t in ml for t in ('neon', 'hologram', 'screen', 'monitor', 'billboard', 'led', 'sign_light', 'glow', 'emiss'))
+        _gm_ecol = _gm.get('emissive_color') if _gm is not None else None
+        _gm_estr = float(_gm.get('emissive_strength') or 0.0) if _gm is not None else 0.0
+        if _em_tex_fp:
+            _eimg = bpy.data.images.load(_em_tex_fp, check_existing=True)
+            _etex = nt.nodes.new('ShaderNodeTexImage')
+            _etex.image = _eimg
+            nt.links.new(_etex.outputs['Color'], bsdf.inputs['Emission Color'])
+            if 'Emission Strength' in bsdf.inputs:
+                bsdf.inputs['Emission Strength'].default_value = max(1.4, _gm_estr)
+        elif _is_neon_mat or (_gm_ecol is not None):
+            if bsdf.inputs['Base Color'].is_linked:
+                nt.links.new(bsdf.inputs['Base Color'].links[0].from_socket, bsdf.inputs['Emission Color'])
+            elif _gm_ecol is not None:
+                bsdf.inputs['Emission Color'].default_value = (float(_gm_ecol[0]), float(_gm_ecol[1]), float(_gm_ecol[2]), 1.0)
+            if 'Emission Strength' in bsdf.inputs:
+                bsdf.inputs['Emission Strength'].default_value = max(1.6, _gm_estr) if _is_neon_mat else max(1.0, _gm_estr)
+        elif bsdf.inputs['Base Color'].is_linked or max(float(_ec[0]), float(_ec[1]), float(_ec[2])) <= 0.02:
             if 'Emission Strength' in bsdf.inputs:
                 bsdf.inputs['Emission Strength'].default_value = 0.0
             bsdf.inputs['Emission Color'].default_value = (0.0, 0.0, 0.0, 1.0)
@@ -1055,13 +1414,22 @@ if _is_char_dir and _master_arm is not None and _anim_dir and os.path.isdir(_ani
 
         def _load_unity_anim_fast(apath):
             cname = apath.stem
-            rot_c, eul_c, pos_c = {}, {}, {}
+            rot_c, eul_c, pos_c, bs_c = {}, {}, {}, {}
             sec_maps = {1: rot_c, 2: eul_c, 3: pos_c}
             leaf_counts = {1: {}, 2: {}, 3: {}}
             leaf_entries = {1: [], 2: [], 3: []}
-            section = 0  # 0=none, 1=rot, 2=eul, 3=pos
+            section = 0  # 0=none, 1=rot, 2=eul, 3=pos, 4=float
             sec_indent = 0
-            cur_t, cur_v, ct = [], [], None
+            cur_t, cur_v, ct, cur_attr = [], [], None, ''
+
+            def _flush_float():
+                nonlocal cur_t, cur_v, ct, cur_attr
+                if section == 4 and cur_t and cur_attr.startswith('blendShape.'):
+                    bs_k = cur_attr[11:].strip()
+                    if bs_k:
+                        ta, va = _decimate_pairs(cur_t, cur_v, 120)
+                        bs_c[bs_k] = (ta, va)
+                cur_t, cur_v, ct, cur_attr = [], [], None, ''
 
             with open(apath, 'rb') as _fh:
                 for raw in _fh:
@@ -1072,8 +1440,8 @@ if _is_char_dir and _master_arm is not None and _anim_dir and os.path.isdir(_ani
                     b0 = s[0]
 
                     if section and indent <= sec_indent and b0 != 45:
+                        _flush_float()
                         section = 0
-                        cur_t, cur_v, ct = [], [], None
 
                     if section == 0:
                         if b0 == 109:  # 'm'
@@ -1084,20 +1452,24 @@ if _is_char_dir and _master_arm is not None and _anim_dir and os.path.isdir(_ani
                             elif s.startswith(b'm_RotationCurves:'):
                                 section = 0 if b'[]' in s else 1
                                 sec_indent = indent
-                                cur_t, cur_v, ct = [], [], None
+                                cur_t, cur_v, ct, cur_attr = [], [], None, ''
                             elif s.startswith(b'm_EulerCurves:'):
                                 section = 0 if b'[]' in s else 2
                                 sec_indent = indent
-                                cur_t, cur_v, ct = [], [], None
+                                cur_t, cur_v, ct, cur_attr = [], [], None, ''
                             elif s.startswith(b'm_PositionCurves:'):
                                 section = 0 if b'[]' in s else 3
                                 sec_indent = indent
-                                cur_t, cur_v, ct = [], [], None
+                                cur_t, cur_v, ct, cur_attr = [], [], None, ''
+                            elif s.startswith(b'm_FloatCurves:'):
+                                section = 0 if b'[]' in s else 4
+                                sec_indent = indent
+                                cur_t, cur_v, ct, cur_attr = [], [], None, ''
                         continue
 
                     if b0 == 45:
                         if s.startswith(b'- curve:'):
-                            cur_t, cur_v, ct = [], [], None
+                            _flush_float()
                             continue
                         s = s[1:].lstrip(b' \t')
                         if not s:
@@ -1110,6 +1482,15 @@ if _is_char_dir and _master_arm is not None and _anim_dir and os.path.isdir(_ani
                         except ValueError:
                             ct = None
                     elif b0 == 118 and ct is not None and s.startswith(b'value:'):
+                        if section == 4:
+                            try:
+                                _fv = float(s[6:].strip())
+                                cur_t.append(ct)
+                                cur_v.append(_fv)
+                            except ValueError:
+                                pass
+                            ct = None
+                            continue
                         _lb, _rb = s.find(b'{'), s.rfind(b'}')
                         if _lb >= 0 and _rb > _lb:
                             x = y = z = 0.0
@@ -1140,7 +1521,11 @@ if _is_char_dir and _master_arm is not None and _anim_dir and os.path.isdir(_ani
                                 else:
                                     cur_v.append((x, y, z))
                         ct = None
+                    elif section == 4 and b0 == 97 and s.startswith(b'attribute:'):
+                        cur_attr = s[10:].strip().strip(b'\'"').decode('utf-8', errors='ignore')
                     elif b0 == 112 and s.startswith(b'path:'):
+                        if section == 4:
+                            continue
                         rp = s[5:].strip().strip(b'\'"').decode('utf-8', errors='ignore')
                         if cur_t:
                             ta, va = _decimate_pairs(cur_t, cur_v, 120)
@@ -1152,6 +1537,7 @@ if _is_char_dir and _master_arm is not None and _anim_dir and os.path.isdir(_ani
                                 leaf_entries[section].append((lf, ta, va))
                         cur_t, cur_v, ct = [], [], None
 
+            _flush_float()
             for _sid, _cmap in sec_maps.items():
                 _lc = leaf_counts[_sid]
                 for _lf, _ta, _va in leaf_entries[_sid]:
@@ -1160,7 +1546,7 @@ if _is_char_dir and _master_arm is not None and _anim_dir and os.path.isdir(_ani
             for k, (ta, ev) in eul_c.items():
                 if k not in rot_c and ev:
                     rot_c[k] = (ta, _euler_deg_to_quat(ev))
-            return cname, rot_c, pos_c
+            return cname, rot_c, pos_c, bs_c
 
         # Build bone lookup table (names, paths, CRC32 hashes, and raw local rest transforms)
         _arm_scale = sum(abs(float(v)) for v in _master_arm.matrix_world.to_scale()) / 3.0
@@ -1211,12 +1597,30 @@ if _is_char_dir and _master_arm is not None and _anim_dir and os.path.isdir(_ani
         except Exception:
             pass
 
+        _sk_meshes = []
+        for _mo in bpy.data.objects:
+            if _mo.type == 'MESH' and _mo.data and getattr(_mo.data, 'shape_keys', None):
+                _kb_lookup = {}
+                for _kb in _mo.data.shape_keys.key_blocks:
+                    _kbn = _kb.name
+                    if _kbn == 'Basis':
+                        continue
+                    _kb_lookup[_kbn] = _kbn
+                    _kb_lookup[_kbn.lower()] = _kbn
+                    _kbn_clean = _re.sub(r'\.[0-9]+$', '', _kbn)
+                    _kb_lookup.setdefault(_kbn_clean.lower(), _kbn)
+                    _kb_lookup.setdefault(str(_zlib.crc32(_kbn.encode('utf-8')) & 0xFFFFFFFF), _kbn)
+                    _kb_lookup.setdefault(str(_zlib.crc32(_kbn_clean.encode('utf-8')) & 0xFFFFFFFF), _kbn)
+                    _kb_lookup.setdefault(str(_zlib.crc32(f'blendShape.{_kbn_clean}'.encode('utf-8')) & 0xFFFFFFFF), _kbn)
+                if _kb_lookup:
+                    _sk_meshes.append((_mo.data.shape_keys, _kb_lookup))
+
         for _ap in _anim_files[:_anim_scan_limit]:
             if len(_baked_actions) >= _anim_budget:
                 break
             try:
-                _cname, _rot_c, _pos_c = _load_unity_anim_fast(_ap)
-                if not _rot_c and not _pos_c:
+                _cname, _rot_c, _pos_c, _bs_c = _load_unity_anim_fast(_ap)
+                if not _rot_c and not _pos_c and not _bs_c:
                     continue
                 _short_name = _cname
                 if _char_name and _short_name.startswith(_char_name + '_Ani_'):
@@ -1304,6 +1708,49 @@ if _is_char_dir and _master_arm is not None and _anim_dir and os.path.isdir(_ani
                     _baked_actions.append((_act, _slot))
                 else:
                     bpy.data.actions.remove(_act, do_unlink=True)
+
+                # Bake matching blendShape curves onto mesh Shape Keys
+                if _bs_c and _sk_meshes:
+                    for _sk_idx, (_sk, _kb_lookup) in enumerate(_sk_meshes):
+                        _bs_hits = []
+                        for _bsk, (_bts, _bvs) in _bs_c.items():
+                            _kbn = _kb_lookup.get(_bsk) or _kb_lookup.get(_bsk.lower())
+                            if _kbn is not None and _bts and _bvs:
+                                _bs_hits.append((_kbn, _bts, _bvs))
+                        if not _bs_hits:
+                            continue
+                        if _sk.animation_data is None:
+                            _sk.animation_data_create()
+                        _face_anm = f'{_short_name or _cname}_Face' + (f'_{_sk_idx}' if _sk_idx else '')
+                        _fact = bpy.data.actions.new(name=_face_anm)
+                        _fact.use_fake_user = True
+                        _fslot = None
+                        if hasattr(_fact, 'slots') and _anim_utils is not None:
+                            _fslot = _fact.slots.new('KEY', _sk.name)
+                            _sk.animation_data.action = _fact
+                            _sk.animation_data.action_slot = _fslot
+                            _ffcurves = _anim_utils.action_ensure_channelbag_for_slot(_fact, _fslot).fcurves
+                        else:
+                            _ffcurves = _fact.fcurves
+                        for _kbn, _bts, _bvs in _bs_hits:
+                            _max_b = max((abs(float(v)) for v in _bvs), default=1.0)
+                            _div = 100.0 if _max_b > 1.5 else 1.0
+                            _kbn_q = _kbn.replace('\\', '\\\\').replace('"', '\\"')
+                            _fc = _ffcurves.new(data_path=f'key_blocks["{_kbn_q}"].value')
+                            _fc.keyframe_points.add(len(_bts))
+                            _co = []
+                            for _t, _v in zip(_bts, _bvs):
+                                _co.append(1.0 + _t * 60.0)
+                                _co.append(max(0.0, min(1.0, float(_v) / _div)))
+                            _fc.keyframe_points.foreach_set('co', _co)
+                            _fc.update()
+                        _ftr = _sk.animation_data.nla_tracks.new()
+                        _ftr.name = _fact.name
+                        _fst = _ftr.strips.new(_fact.name, 1, _fact)
+                        if hasattr(_fst, 'action_slot') and _fslot is not None:
+                            _fst.action_slot = _fslot
+                        _ftr.mute = True
+                        _sk.animation_data.action = None
             except Exception as _ae:
                 print(f'WARN anim bake {_ap.name}: {_ae}', flush=True)
 
@@ -1467,6 +1914,23 @@ if _save_blend:
                     pass
         except Exception as _be:
             print(f'WARN auto-orient .blend step: {_be}', flush=True)
+
+    if _master_arm is not None:
+        try:
+            _organize_bone_collections(_master_arm)
+        except Exception as _bce:
+            print(f'WARN bone collections: {_bce}', flush=True)
+
+    if _is_char_dir and _use_toon_blend:
+        try:
+            _apply_zzz_toon_shader_to_blend()
+        except Exception as _tse:
+            print(f'WARN ZZZ_Toon_Shader: {_tse}', flush=True)
+    elif not _is_char_dir:
+        try:
+            _apply_scene_lights_and_world(_char_dir)
+        except Exception as _sle:
+            print(f'WARN scene lights .blend: {_sle}', flush=True)
 
     try:
         bpy.ops.file.pack_all()
