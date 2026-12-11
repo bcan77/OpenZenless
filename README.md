@@ -39,7 +39,7 @@
 ---
 
 > [!WARNING]
-> **RELEASE NOTES:** OpenZenless is under active development and may not work out of the box on every system. This repo aims to fully support all platforms with our updates, but it's really hard to verify every type of device as a solo developer. Please take your time to report issues in the "Issues" tab so we can get this tool accesible for everyone!
+> **RELEASE NOTES:** Development is currently slowed down as the program basically can do everything and OpenZenless will not be moving to a mass-release system where updates are slower but there is more (and more polished) content on each update, please do not be worried about game version compatability, as the latest version (v1 and above) currently support the latest revision/patch of the game.
 
 ---
 
