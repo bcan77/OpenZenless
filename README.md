@@ -39,7 +39,7 @@
 ---
 
 > [!WARNING]
-> **RELEASE NOTES:** Development is currently slowed down as the program basically can do everything and OpenZenless will not be moving to a mass-release system where updates are slower but there is more (and more polished) content on each update, please do not be worried about game version compatability, as the latest version (v1 and above) currently support the latest revision/patch of the game.
+> **RELEASE NOTES:** Development is currently slowed down as the program basically can do everything and OpenZenless will now be moving to a mass-release system where updates are slower but there is more (and more polished) content on each update, please do not be worried about game version compatability, as the latest version (v1 and above) currently support the latest revision/patch of the game.
 
 ---
 
