@@ -7,7 +7,9 @@ repository.workspace = true
 description = "Zero-runtime-dependency Rust binary parsing, hashing, and audio mapping core for OpenZenless"
 
 [dependencies]
+aes = "0.8"
 flate2 = "1"
+oozextract = "0.5"
 rayon = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

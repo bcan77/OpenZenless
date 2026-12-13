@@ -14,7 +14,11 @@ use serde_json::{Map, Value};
 
 use crate::containers::{parse_akpk, AkpkEntryKind};
 use crate::hash::{wwise_fnv1_32, wwise_fnv1_64, FastU64Map, FastU64Set};
+use crate::mhy::parse_blk_bundles;
+use crate::unity::SerializedFile;
 use crate::{resolve_files_root, OzError, Result};
+
+pub const KNOWN_VOICEDATA_BLKS: [&str; 2] = ["4243375213.blk", "3039806348.blk"];
 
 pub const OZAM_MAGIC: &[u8; 6] = b"OZAM\x01\x00";
 pub const WWISE_LANGUAGES: [&str; 4] =
@@ -938,6 +942,140 @@ pub fn build_audio_map_from_records(
         meta,
         source_format: "native_ozam".to_string(),
     }
+}
+
+/// Extract `(asset_name, bytes)` pairs for any `VoiceData` TextAsset inside an encrypted `.blk`.
+pub fn extract_voicedata_from_blk(blk_path: &Path) -> Result<Vec<(String, Vec<u8>)>> {
+    let raw = fs::read(blk_path)?;
+    let bundles = parse_blk_bundles(&raw)?;
+    let mut found = Vec::new();
+    for bundle in &bundles {
+        for entry in &bundle.files {
+            if entry.path.ends_with(".resS") || entry.path.ends_with(".resource") {
+                continue;
+            }
+            let Ok(sf) = SerializedFile::parse(&entry.data) else {
+                continue;
+            };
+            for ta in sf.extract_text_assets(&entry.data) {
+                let name_hit = ta.name.to_ascii_lowercase().contains("voicedata");
+                let body_hit = ta.data.windows(10).any(|w| w == b"voidBlocks");
+                if name_hit || body_hit {
+                    found.push((ta.name, ta.data));
+                }
+            }
+        }
+    }
+    Ok(found)
+}
+
+fn find_blk_by_name(dir: &Path, target_name: &str) -> Option<PathBuf> {
+    let direct = dir.join(target_name);
+    if direct.is_file() {
+        return Some(direct);
+    }
+    let Ok(rd) = fs::read_dir(dir) else {
+        return None;
+    };
+    let mut subdirs = Vec::new();
+    for ent in rd.flatten() {
+        let p = ent.path();
+        if p.is_dir() {
+            subdirs.push(p);
+        } else if p.file_name().and_then(|s| s.to_str()) == Some(target_name) {
+            return Some(p);
+        }
+    }
+    subdirs.sort();
+    for sub in subdirs {
+        if let Some(hit) = find_blk_by_name(&sub, target_name) {
+            return Some(hit);
+        }
+    }
+    None
+}
+
+/// Locate known `VoiceData` `.blk` containers under `files_root/Blocks`.
+pub fn find_voicedata_blks(files_root: &Path) -> Vec<PathBuf> {
+    let blocks_dir = files_root.join("Blocks");
+    if !blocks_dir.is_dir() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for name in KNOWN_VOICEDATA_BLKS {
+        if let Some(p) = find_blk_by_name(&blocks_dir, name) {
+            if let Ok(canon) = fs::canonicalize(&p) {
+                if seen.insert(canon) {
+                    out.push(p);
+                }
+            } else if seen.insert(p.clone()) {
+                out.push(p);
+            }
+        }
+    }
+    out
+}
+
+/// Build an `AudioMap` end-to-end purely from a ZZZ install root (no external tools required).
+pub fn build_audio_map_from_game_root(game_root: &Path) -> Result<AudioMap> {
+    let files_root = resolve_files_root(game_root);
+    let blk_paths = find_voicedata_blks(&files_root);
+    if blk_paths.is_empty() {
+        return Err(OzError::InvalidFormat(format!(
+            "No known VoiceData .blk files ({KNOWN_VOICEDATA_BLKS:?}) found under {}",
+            files_root.display()
+        )));
+    }
+
+    let mut blobs: Vec<(String, Vec<u8>)> = blk_paths
+        .par_iter()
+        .filter_map(|p| {
+            let bname = p
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_string();
+            extract_voicedata_from_blk(p).ok().map(|items| {
+                items
+                    .into_iter()
+                    .map(|(_aname, data)| (bname.clone(), data))
+                    .collect::<Vec<_>>()
+            })
+        })
+        .flatten()
+        .collect();
+
+    blobs.sort_by_key(|b| std::cmp::Reverse(b.1.len()));
+    let used_blks: Vec<String> = blobs
+        .iter()
+        .map(|(b, _)| b.clone())
+        .filter(|b| !b.is_empty())
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+
+    let mut all_entries = Vec::new();
+    let mut all_events = Vec::new();
+    for (_bname, raw) in &blobs {
+        let vd = parse_voicedata_text(raw);
+        all_entries.extend(vd.entries);
+        all_events.extend(vd.all_external_events);
+    }
+
+    let scan = scan_audio_pcks(game_root);
+    let ev_map = harvest_event_names(&files_root, &all_events);
+    let mut amap = build_audio_map_from_records(
+        &all_entries,
+        &all_events,
+        &scan.ext_hashes,
+        &scan.wem_ids,
+        &scan.soundbank_pcks,
+        Some(&ev_map),
+    );
+    amap.meta
+        .insert("voicedata_blks".to_string(), Value::from(used_blks));
+    Ok(amap)
 }
 
 #[cfg(test)]

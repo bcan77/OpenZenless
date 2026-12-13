@@ -3,9 +3,11 @@
 pub mod audio_map;
 pub mod containers;
 pub mod hash;
+pub mod mhy;
 pub mod res_dat;
 pub mod sophon;
 pub mod textmap;
+pub mod unity;
 
 use std::fmt;
 use std::io;

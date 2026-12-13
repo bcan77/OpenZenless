@@ -9,17 +9,19 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use oz_core::audio_map::{
-    build_audio_map_from_records, harvest_event_names, load_ozam, parse_voicedata_text,
-    scan_audio_pcks, AudioMap,
+    build_audio_map_from_game_root, build_audio_map_from_records, harvest_event_names, load_ozam,
+    parse_voicedata_text, scan_audio_pcks, AudioMap,
 };
 use oz_core::containers::{
     detect_magic, extract_pck_entries, format_hex_dump, human_size, parse_akpk, parse_bnk,
     AkpkEntryKind,
 };
 use oz_core::hash::FastU64Set;
+use oz_core::mhy::parse_blk_bundles;
 use oz_core::res_dat::NapResDat;
 use oz_core::sophon::decode_sophon_manifest;
 use oz_core::textmap::parse_zzz_flatbuffer_textmap;
+use oz_core::unity::{class_id_name, SerializedFile};
 use oz_core::{resolve_files_root, OzError, Result};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -27,7 +29,7 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 fn print_help() {
     println!(
         "\
-openzenless-rs {VERSION} (Phase 1 — zero-runtime-dependency core)
+openzenless-rs {VERSION} (Phase 2a — zero-runtime-dependency core)
 
 USAGE:
     openzenless-rs <COMMAND> [OPTIONS]
@@ -35,6 +37,10 @@ USAGE:
 COMMANDS:
     inspect <file> [--hex <bytes>]
         Detect container magic, size, container summary, and optional hex dump.
+    blk-list <file.blk> [--objects] [--limit <N>]
+        Decrypt mhy0/mhy1 .blk bundles and list CAB entries (and Unity objects with --objects).
+    blk-unpack <file.blk> --out <dir> [--text-assets-only]
+        Decrypt and unpack raw CAB files or TextAssets from a .blk file.
     pck-list <file.pck> [--map <ozam>] [--limit <N>]
         List AKPK entry counts and sample/all entries (with optional .ozam path mapping).
     pck-extract <file.pck> --out <dir> [--map <ozam>] [--ext-only]
@@ -43,8 +49,8 @@ COMMANDS:
         Inspect an .ozam map and optionally measure live .pck EXT coverage.
     audio-map lookup --map <ozam> <key...>
         Resolve one or more 16-hex EXT hashes or 32-bit WEM IDs.
-    audio-map build --voicedata <file_or_dir>... --out <ozam> [--root <game_root>]
-        Build an .ozam map directly from extracted VoiceData text files.
+    audio-map build --out <ozam> [--root <game_root>] [--voicedata <file_or_dir>...]
+        Build an .ozam map directly from a ZZZ install (--root) or extracted VoiceData files.
     res-dat <file.dat> [--resolve-path <u64>]... [--resolve-bundle <u64>]... [--no-deps]
         Parse ZZZ Res.dat (v3.3 44B / v3.4+ 36B) and resolve .blk dependency closures.
     textmap <file.bin> [--search <query>] [--limit <N>]
@@ -464,45 +470,51 @@ fn cmd_audio_map(args: &[String]) -> Result<()> {
                 }
                 i += 1;
             }
-            if sources.is_empty() {
+            if sources.is_empty() && root_path.is_none() {
                 return Err(OzError::InvalidFormat(
-                    "audio-map build requires --voicedata <file_or_dir>".into(),
+                    "audio-map build requires --root <game_root> or --voicedata <file_or_dir>"
+                        .into(),
                 ));
             }
             let out = out_path.ok_or_else(|| {
                 OzError::InvalidFormat("audio-map build requires --out <ozam>".into())
             })?;
 
-            let mut files = Vec::new();
-            for s in &sources {
-                collect_voicedata_files(s, &mut files);
-            }
             let t0 = Instant::now();
-            let mut all_entries = Vec::new();
-            let mut all_events = Vec::new();
-            for f in &files {
-                let raw = fs::read(f)?;
-                let vd = parse_voicedata_text(&raw);
-                all_entries.extend(vd.entries);
-                all_events.extend(vd.all_external_events);
-            }
-
-            let (local_ext, local_wem, sb_pcks, ev_map) = if let Some(root) = &root_path {
-                let scan = scan_audio_pcks(root);
-                let ev = harvest_event_names(&resolve_files_root(root), &all_events);
-                (scan.ext_hashes, scan.wem_ids, scan.soundbank_pcks, Some(ev))
+            let amap = if sources.is_empty() {
+                let root = root_path.as_ref().unwrap();
+                build_audio_map_from_game_root(root)?
             } else {
-                (FastU64Set::default(), HashSet::new(), Vec::new(), None)
-            };
+                let mut files = Vec::new();
+                for s in &sources {
+                    collect_voicedata_files(s, &mut files);
+                }
+                let mut all_entries = Vec::new();
+                let mut all_events = Vec::new();
+                for f in &files {
+                    let raw = fs::read(f)?;
+                    let vd = parse_voicedata_text(&raw);
+                    all_entries.extend(vd.entries);
+                    all_events.extend(vd.all_external_events);
+                }
 
-            let amap = build_audio_map_from_records(
-                &all_entries,
-                &all_events,
-                &local_ext,
-                &local_wem,
-                &sb_pcks,
-                ev_map.as_ref(),
-            );
+                let (local_ext, local_wem, sb_pcks, ev_map) = if let Some(root) = &root_path {
+                    let scan = scan_audio_pcks(root);
+                    let ev = harvest_event_names(&resolve_files_root(root), &all_events);
+                    (scan.ext_hashes, scan.wem_ids, scan.soundbank_pcks, Some(ev))
+                } else {
+                    (FastU64Set::default(), HashSet::new(), Vec::new(), None)
+                };
+
+                build_audio_map_from_records(
+                    &all_entries,
+                    &all_events,
+                    &local_ext,
+                    &local_wem,
+                    &sb_pcks,
+                    ev_map.as_ref(),
+                )
+            };
             amap.save_ozam(&out)?;
             let dt_ms = t0.elapsed().as_secs_f64() * 1000.0;
             println!(
@@ -715,6 +727,194 @@ fn cmd_sophon(args: &[String]) -> Result<()> {
     Ok(())
 }
 
+fn sanitize_blk_rel(rel: &str) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in Path::new(&rel.replace('\\', "/")).components() {
+        if let std::path::Component::Normal(seg) = comp {
+            out.push(seg);
+        }
+    }
+    out
+}
+
+fn cmd_blk_list(args: &[String]) -> Result<()> {
+    let mut file: Option<PathBuf> = None;
+    let mut show_objects = false;
+    let mut limit: usize = 25;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--objects" => show_objects = true,
+            "--limit" => {
+                limit = require_arg(args, &mut i, "--limit")?
+                    .parse::<usize>()
+                    .map_err(|e| OzError::InvalidFormat(format!("Invalid --limit: {e}")))?;
+            }
+            s if s.starts_with('-') => {
+                return Err(OzError::InvalidFormat(format!("Unknown option: {s}")));
+            }
+            pos => {
+                if file.is_some() {
+                    return Err(OzError::InvalidFormat(format!(
+                        "Unexpected argument: {pos}"
+                    )));
+                }
+                file = Some(PathBuf::from(pos));
+            }
+        }
+        i += 1;
+    }
+
+    let path = file.ok_or_else(|| OzError::InvalidFormat("blk-list requires <file.blk>".into()))?;
+    let raw = fs::read(&path)?;
+    let t0 = Instant::now();
+    let bundles = parse_blk_bundles(&raw)?;
+    let dt_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let total_entries: usize = bundles.iter().map(|b| b.files.len()).sum();
+    println!(
+        "BLK {}: {} bundle(s), {} CAB/resource file(s) decrypted in {dt_ms:.2} ms",
+        path.display(),
+        bundles.len(),
+        total_entries
+    );
+
+    for (bi, b) in bundles.iter().enumerate() {
+        println!(
+            "  Bundle #{bi} [{} @ 0x{:x}, codec={}]: {} file(s)",
+            b.signature,
+            b.offset,
+            if b.is_oodle { "Oodle" } else { "LZ4" },
+            b.files.len()
+        );
+        for f in &b.files {
+            println!("    - {} ({})", f.path, human_size(f.data.len() as u64));
+            if show_objects && !f.path.ends_with(".resS") && !f.path.ends_with(".resource") {
+                match SerializedFile::parse(&f.data) {
+                    Ok(sf) => {
+                        println!(
+                            "      SerializedFile v{} ({}, {} objects)",
+                            sf.version,
+                            sf.unity_version.replace('\n', " "),
+                            sf.objects.len()
+                        );
+                        let n_show = if limit == 0 {
+                            sf.objects.len()
+                        } else {
+                            limit.min(sf.objects.len())
+                        };
+                        for obj in &sf.objects[..n_show] {
+                            let cname = class_id_name(obj.class_id);
+                            let oname = sf.read_object_name(&f.data, obj);
+                            match oname {
+                                Some(nm) => println!(
+                                    "        [{cname} #{}] {} ({})",
+                                    obj.path_id,
+                                    nm,
+                                    human_size(u64::from(obj.byte_size))
+                                ),
+                                None => println!(
+                                    "        [{cname} #{}] ({})",
+                                    obj.path_id,
+                                    human_size(u64::from(obj.byte_size))
+                                ),
+                            }
+                        }
+                    }
+                    Err(e) => println!("      (SerializedFile skipped: {e})"),
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn cmd_blk_unpack(args: &[String]) -> Result<()> {
+    let mut file: Option<PathBuf> = None;
+    let mut out_dir: Option<PathBuf> = None;
+    let mut text_only = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--out" => out_dir = Some(PathBuf::from(require_arg(args, &mut i, "--out")?)),
+            "--text-assets-only" => text_only = true,
+            s if s.starts_with('-') => {
+                return Err(OzError::InvalidFormat(format!("Unknown option: {s}")));
+            }
+            pos => {
+                if file.is_some() {
+                    return Err(OzError::InvalidFormat(format!(
+                        "Unexpected argument: {pos}"
+                    )));
+                }
+                file = Some(PathBuf::from(pos));
+            }
+        }
+        i += 1;
+    }
+
+    let path =
+        file.ok_or_else(|| OzError::InvalidFormat("blk-unpack requires <file.blk>".into()))?;
+    let out =
+        out_dir.ok_or_else(|| OzError::InvalidFormat("blk-unpack requires --out <dir>".into()))?;
+
+    let t0 = Instant::now();
+    let raw = fs::read(&path)?;
+    let bundles = parse_blk_bundles(&raw)?;
+    fs::create_dir_all(&out)?;
+
+    let mut written = 0usize;
+    let mut total_bytes = 0u64;
+    for b in &bundles {
+        for f in &b.files {
+            if text_only {
+                if f.path.ends_with(".resS") || f.path.ends_with(".resource") {
+                    continue;
+                }
+                let Ok(sf) = SerializedFile::parse(&f.data) else {
+                    continue;
+                };
+                for ta in sf.extract_text_assets(&f.data) {
+                    let fname = if ta.name.is_empty() {
+                        format!("{}.bytes", ta.path_id)
+                    } else {
+                        ta.name.clone()
+                    };
+                    let mut rel = sanitize_blk_rel(&fname);
+                    if rel.as_os_str().is_empty() {
+                        rel = PathBuf::from(format!("{}.bytes", ta.path_id));
+                    }
+                    let dest = out.join(rel);
+                    if let Some(par) = dest.parent() {
+                        fs::create_dir_all(par)?;
+                    }
+                    fs::write(&dest, &ta.data)?;
+                    written += 1;
+                    total_bytes += ta.data.len() as u64;
+                }
+            } else {
+                let mut rel = sanitize_blk_rel(&f.path);
+                if rel.as_os_str().is_empty() {
+                    rel = PathBuf::from(format!("bundle_{}.bin", b.offset));
+                }
+                let dest = out.join(rel);
+                if let Some(par) = dest.parent() {
+                    fs::create_dir_all(par)?;
+                }
+                fs::write(&dest, &f.data)?;
+                written += 1;
+                total_bytes += f.data.len() as u64;
+            }
+        }
+    }
+    let dt_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    println!(
+        "Unpacked {written} file(s) ({}) to {} in {dt_ms:.2} ms",
+        human_size(total_bytes),
+        out.display()
+    );
+    Ok(())
+}
+
 fn run(args: &[String]) -> Result<()> {
     let Some(cmd) = args.first().map(String::as_str) else {
         print_help();
@@ -731,6 +931,8 @@ fn run(args: &[String]) -> Result<()> {
             Ok(())
         }
         "inspect" => cmd_inspect(rest),
+        "blk-list" => cmd_blk_list(rest),
+        "blk-unpack" => cmd_blk_unpack(rest),
         "pck-list" => cmd_pck_list(rest),
         "pck-extract" => cmd_pck_extract(rest),
         "audio-map" => cmd_audio_map(rest),
