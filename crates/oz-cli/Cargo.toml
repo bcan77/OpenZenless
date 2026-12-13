@@ -1,0 +1,15 @@
+[package]
+name = "oz-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "OpenZenless native Rust CLI (Phase 1)"
+
+[[bin]]
+name = "openzenless-rs"
+path = "src/main.rs"
+
+[dependencies]
+oz-core = { path = "../oz-core" }
+serde_json = "1"

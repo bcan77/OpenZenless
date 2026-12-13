@@ -1,0 +1,44 @@
+name: Rust CI
+
+on:
+  push:
+    branches: ["rust-v2"]
+  pull_request:
+    branches: ["rust-v2"]
+
+jobs:
+  verify:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run workspace unit tests
+        run: cargo test --workspace --verbose
+
+      - name: Build release CLI binary
+        run: cargo build --release --bin openzenless-rs
+
+      - name: Check release CLI --version (Unix)
+        if: runner.os != 'Windows'
+        run: ./target/release/openzenless-rs --version
+
+      - name: Check release CLI --version (Windows)
+        if: runner.os == 'Windows'
+        run: .\target\release\openzenless-rs.exe --version

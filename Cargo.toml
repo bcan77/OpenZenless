@@ -1,0 +1,17 @@
+[workspace]
+members = [
+    "crates/oz-core",
+    "crates/oz-cli",
+]
+resolver = "2"
+
+[workspace.package]
+version = "2.0.0-alpha.1"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/bcan77/OpenZenless"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

@@ -1,0 +1,22 @@
+target/
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+cache/
+Exports/
+dist/
+build/
+*.AppImage
+*.AppDir/
+*.blk
+*.pck
+*.bnk
+*.wem
+*.wav
+*.fbx
+*.glb
+*.blend
+*.ozam
+.DS_Store
+Sticker Packs/
