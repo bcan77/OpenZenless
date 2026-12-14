@@ -1,12 +1,15 @@
-//! Pure-Rust zero-runtime-dependency core for OpenZenless Phase 1.
+//! Pure-Rust zero-runtime-dependency core for OpenZenless Phase 2b.
 
 pub mod audio_map;
 pub mod containers;
 pub mod hash;
+pub mod indexer;
+pub mod mesh;
 pub mod mhy;
 pub mod res_dat;
 pub mod sophon;
 pub mod textmap;
+pub mod texture;
 pub mod unity;
 
 use std::fmt;

@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "OpenZenless native Rust CLI (Phase 1)"
+description = "OpenZenless native Rust CLI (Phase 2b)"
 
 [[bin]]
 name = "openzenless-rs"

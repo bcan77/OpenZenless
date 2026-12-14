@@ -9,7 +9,10 @@ description = "Zero-runtime-dependency Rust binary parsing, hashing, and audio m
 [dependencies]
 aes = "0.8"
 flate2 = "1"
+half = "2"
 oozextract = "0.5"
+png = "0.18"
 rayon = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+texture2ddecoder = "0.1"
