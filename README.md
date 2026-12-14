@@ -1,22 +1,29 @@
 # OpenZenless (`rust-v2`)
 
-> Pure-Rust, zero-runtime-dependency rewrite branch of **OpenZenless** (`2.0.0-alpha.1` — Phase 2a).
-> Stable Python `v1.2.0` remains untouched on [`main`](https://github.com/bcan77/OpenZenless/tree/main).
+> Pure-Rust, zero-runtime-dependency rewrite branch of **OpenZenless** (`2.0.0-alpha.2` — **Phase 2b**).
+> Stable Python `v1.4.0` remains on [`main`](https://github.com/bcan77/OpenZenless/tree/main) and auto-uses `openzenless-rs` when bundled.
 
-## Phase 1 + Phase 2a Scope (`oz-core` + `openzenless-rs`)
+## Phase 1 + Phase 2a + Phase 2b Scope (`oz-core` + `openzenless-rs`)
 
-Delivers binary parsing, hashing, `.pck`/`.bnk` audio mapping/extraction, ZZZ `mhy0`/`mhy1` `.blk` decryption, Oodle/LZ4 decompression, and Unity `SerializedFile` `TextAsset` extraction in a single pure-Rust native binary (zero Wine, `.NET`, `AnimeStudio.CLI`, or Python venv required):
+Delivers binary parsing, hashing, `.pck`/`.bnk` audio mapping/extraction, ZZZ `mhy0`/`mhy1` `.blk` decryption, Oodle/LZ4 decompression, parallel block scanning, and native Unity asset extraction (`Texture2D` / `Sprite` / `Mesh` / `Material` / skinned `--scene` `.glb`) in a single pure-Rust native binary (zero Wine, `.NET`, `AnimeStudio.CLI`, or Python venv required):
 
 - **`oz_core::mhy`** — Pure-Rust ZZZ `mhy0`/`mhy1` `.blk` decryptor (S-Box/ShiftRow scrambling + AES-128-ECB + ZZZ PRGA RC4 + parallel Oodle/`oozextract` & LZ4 block decompression).
-- **`oz_core::unity`** — Pure-Rust Unity `SerializedFile` (`CAB-*`) table-of-contents parser and `TextAsset` / object-name extractor.
+- **`oz_core::unity`** — Pure-Rust Unity `SerializedFile` (`CAB-*`) parser (`BinReader`, `PPtr`, `StreamingInfo`, `SerializedType`, `FileIdentifier` externals), Rayon-parallel `UnityWorkspace` (`CAB`/`.resS` resolution), `AssetBundle`, `GameObject`, `Transform`, `MeshFilter`, `MeshRenderer`, ZZZ `SkinnedMeshRenderer`, ZZZ `Material`, and `TextAsset` extraction.
+- **`oz_core::texture`** — Pure-Rust ZZZ `Texture2D` & `Sprite` decoder (`ASTC 4x4–12x12`, `BC1`–`BC7`, `ETC1`/`ETC2`/`EAC`, `PVRTC`, `ATC`, Unity Crunch, uncompressed/half/float formats), row flip, sprite atlas cropping, and PNG encoder.
+- **`oz_core::mesh`** — Pure-Rust ZZZ `Mesh` parser (`SubMesh`, `BlendShapeData`, `m_BindPose`, `VertexData`, `CompressedMesh`, `.resS` buffers) exporting `.obj`, standalone `.glb`, and hierarchical/skinned `--scene` `scene.glb` with embedded PNG textures and PBR materials.
+- **`oz_core::indexer`** — Rayon-parallel `scan-blks` indexer across entire `Blocks/` directories with `AssetBundle` path resolution and class/name filters.
 - **`oz_core::audio_map`** — End-to-end standalone `.ozam` audio map builder directly from ZZZ `Blocks/` (`VoiceData` `.blk` decryption -> `Wwise EXT` 64-bit FNV-1 + 2-pass legacy recovery + SoundBank `HIRC` 32-bit WEM resolution -> wire-compatible `.ozam`).
 - **`oz_core::containers`** — Magic detection, hex dump formatting, seek-only Wwise `.pck` (`AKPK`) header/table parser + streaming `.ozam`-mapped extractor, and `.bnk` (`BKHD` / `DIDX` / `DATA`) WEM extractor.
 - **`oz_core::res_dat`** — ZZZ `NapAssetBundleIndexAsset` (`Res.dat`) parser auto-detecting ZZZ `<=3.3` (44-byte) and `3.4+` (36-byte) layouts with sub-millisecond transitive `.blk` dependency resolution.
 - **`oz_core::hash`, `textmap`, `sophon`** — Pure-Rust `xxh64`, Wwise FNV-1 (`64`/`32`), FlatBuffer `TextMap` decoder, and Sophon CDN protobuf manifest decoder.
-- **`openzenless-rs`** — Self-contained CLI exposing `inspect`, `blk-list`, `blk-unpack`, `pck-list`, `pck-extract`, `audio-map {stats,lookup,build}`, `res-dat`, `textmap`, and `sophon`.
+- **`openzenless-rs`** — Self-contained CLI exposing `inspect`, `blk-list`, `blk-unpack`, `export`, `scan-blks`, `pck-list`, `pck-extract`, `audio-map {stats,lookup,build}`, `res-dat`, `textmap`, and `sophon`.
 
 ## Measured Live ZZZ 3.3 / 3.4 Results
 
+- **4-`.blk` Native Export (`Texture2D` + `Mesh`, 147 assets, ZZZ 3.4)**: **`1.122 s`** (`1116.50 ms`, `0` skipped/warnings) vs `AnimeStudio.CLI.exe` via Wine **`19.218 s`** (`142` assets, `5` skipped) — **`17.1x` faster** in pure Rust.
+- **Bit-for-Bit Texture & Mesh Parity**: 9/9 ZZZ 3.4 PNGs (`Lindverne_Body_Map1_{A,D,M,N}`, `Lindverne_Body_Map2_{A,D,M,N}`, `Lindverne_Face_D`) matched `AnimeStudio.CLI.exe` with **`100.00%` exact RGBA bytes (`max_diff = 0`)**; `Avatar_Female_Size02_EllenOnCampus_LOD3` matched geometry identically (`3,262` vertices, `3,098` triangles).
+- **Multi-`.blk` `--scene` GLB (`1360592847.blk` + `3768400358.blk`)**: **`1.663 s`** (`1658.12 ms`), `39` assets (`19` Material, `7` Mesh, `13` Texture2D), producing a `6.31 MB` valid glTF v2 `scene.glb` (`meshes=7`, `textures=2`, `nodes=6650`, `joints=157`).
+- **Full 6,164-`.blk` ZZZ 3.4 Parallel Scan (`scan-blks`)**: Scanned **`6,164` `.blk` files (`752,195` CABs, `68,500,858` objects)** in **`124.51 s`** (**`49.5 blks/s`**).
 - **Decrypt & inspect `4243375213.blk`** (`336` `mhy1`/Oodle bundles, `341` CAB files): **`177.16 ms`**
 - **Decrypt & inspect `2837526243.blk`** (`42.78 MB` `Res.dat` CAB bundle): **`136.95 ms`**
 - **Full native `.ozam` audio map build from ZZZ 3.4 `--root`** (`95,916` paths, `383,664` EXT keys, `85,361 / 85,463` = **`99.88%`** coverage, zero Wine/.NET): **`1.93 s`** (load `.ozam` in `45.77 ms`, parallel scan of `113` `.pck` files in `11.96–20.17 ms`)
@@ -30,6 +37,8 @@ Delivers binary parsing, hashing, `.pck`/`.bnk` audio mapping/extraction, ZZZ `m
 cargo test --workspace
 cargo build --release --bin openzenless-rs
 
+./target/release/openzenless-rs export "/path/to/Blocks/1360592847.blk" --out ./out --scene
+./target/release/openzenless-rs scan-blks "/path/to/Blocks" --types Mesh,Texture2D,Material --filter Ellen --limit 30
 ./target/release/openzenless-rs blk-list "/path/to/Blocks/4243375213.blk" --objects --limit 10
 ./target/release/openzenless-rs audio-map build --root "/path/to/ZZZ" --out ./oz_audio_map.ozam
 ./target/release/openzenless-rs res-dat path/to/Res.dat --resolve-path <u64>
@@ -40,6 +49,7 @@ cargo build --release --bin openzenless-rs
 
 - **Phase 1 (Done)**: `oz-core` parsers/hashes/audio map/Res.dat/TextMap/Sophon + `openzenless-rs` CLI
 - **Phase 2a (Done)**: Pure-Rust ZZZ `mhy0`/`mhy1` `.blk` decryptor + Oodle/LZ4 + Unity `SerializedFile` `TextAsset` extractor + zero-Wine `.ozam` builder
-- **Phase 2b**: Native `Texture2D` (ASTC/BCn -> `.png`), `Mesh` / `AnimationClip` -> rigged `.glb` extractor
+- **Phase 2b (Done)**: Pure-Rust Unity engine replacing `AnimeStudio.CLI` (`Texture2D` / `Sprite` -> PNG, `Mesh` / `SkinnedMeshRenderer` / `Material` / `--scene` -> `.glb`/`.obj`, Rayon `scan-blks`)
+- **Phase 2c**: Native `AnimationClip` / ACL curve decoding -> animated `.glb`
 - **Phase 3**: Native `.wem` → `.wav` audio decoder (eliminating `vgmstream-cli`)
 - **Phase 4**: `egui` + `wgpu` Desktop Studio UI + 3D viewport (OpenZenless `v2.0.0`)
