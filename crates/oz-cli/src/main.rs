@@ -1,4 +1,4 @@
-//! Native zero-runtime-dependency Phase 2b CLI for OpenZenless (`openzenless-rs`).
+//! Native zero-runtime-dependency Phase 2c CLI for OpenZenless (`openzenless-rs`).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::env;
@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
 
+use oz_core::anim::{build_workspace_tos, export_anim_yaml, UnityAnimationClip};
 use oz_core::audio_map::{
     build_audio_map_from_game_root, build_audio_map_from_records, harvest_event_names, load_ozam,
     parse_voicedata_text, scan_audio_pcks, AudioMap,
@@ -39,7 +40,7 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 fn print_help() {
     println!(
         "\
-openzenless-rs {VERSION} (Phase 2b — native Unity engine & zero-runtime-dependency core)
+openzenless-rs {VERSION} (Phase 2c — native Unity engine & HoYo ACL v2 animation core)
 
 USAGE:
     openzenless-rs <COMMAND> [OPTIONS]
@@ -51,7 +52,7 @@ COMMANDS:
         Decrypt mhy0/mhy1 .blk bundles and list CAB entries (and Unity objects with --objects).
     blk-unpack <file.blk> --out <dir> [--text-assets-only]
         Decrypt and unpack raw CAB files or TextAssets from a .blk file.
-    export <blk_or_dir>... --out <dir> [--types Texture2D,Mesh,Sprite,Material,TextAsset] [--filter <substr>] [--format glb|obj] [--scene]
+    export <blk_or_dir>... --out <dir> [--types Texture2D,Mesh,Sprite,Material,TextAsset,AnimationClip] [--filter <substr>] [--format glb|obj] [--scene]
         Native pure-Rust Unity asset & .glb exporter (no Wine / .NET / AnimeStudio.CLI).
     scan-blks <blocks_dir> [--out <map.json>] [--types <csv>] [--filter <substr>] [--limit <N>]
         Parallel Rayon scan across all .blk files in a ZZZ Blocks/ directory.
@@ -1020,7 +1021,7 @@ fn alloc_unique_path(
 fn cmd_export(args: &[String]) -> Result<()> {
     let mut inputs: Vec<PathBuf> = Vec::new();
     let mut out_dir: Option<PathBuf> = None;
-    let mut types_csv = "Texture2D,Mesh,Sprite,Material,TextAsset".to_string();
+    let mut types_csv = "Texture2D,Mesh,Sprite,Material,TextAsset,AnimationClip".to_string();
     let mut filter = String::new();
     let mut format = "glb".to_string();
     let mut wants_scene = false;
@@ -1065,6 +1066,9 @@ fn cmd_export(args: &[String]) -> Result<()> {
     }
     let ws = UnityWorkspace::load_blk_paths(&blks)?;
     fs::create_dir_all(&out)?;
+    let anim_tos = type_set
+        .contains(&74)
+        .then(|| build_workspace_tos(&ws, true));
 
     let mut exported: BTreeMap<&'static str, usize> = BTreeMap::new();
     let mut warnings = 0usize;
@@ -1258,6 +1262,38 @@ fn cmd_export(args: &[String]) -> Result<()> {
                         }
                     }
                 }
+                74 => {
+                    let anim_dir = out.join("AnimationClip");
+                    fs::create_dir_all(&anim_dir)?;
+                    let tos = anim_tos
+                        .as_ref()
+                        .expect("anim_tos built when class 74 active");
+                    match UnityAnimationClip::parse(&cab.sf, &cab.raw, obj, Some(&ws), tos) {
+                        Ok(clip) => {
+                            if clip.has_curves() || clip.duration > 0.0 {
+                                let base = sanitize_asset_filename(&clip.name, &fb);
+                                let dest = alloc_unique_path(
+                                    &anim_dir,
+                                    &base,
+                                    obj.path_id,
+                                    "anim",
+                                    &mut used_names,
+                                );
+                                fs::write(&dest, export_anim_yaml(&clip))?;
+                                *exported.entry("AnimationClip").or_insert(0) += 1;
+                            }
+                        }
+                        Err(e) => {
+                            if warnings < 5 {
+                                eprintln!(
+                                    "warn: AnimationClip '{}' (#{}): {e}",
+                                    oname, obj.path_id
+                                );
+                            }
+                            warnings += 1;
+                        }
+                    }
+                }
                 _ => {}
             }
         }
@@ -1268,13 +1304,14 @@ fn cmd_export(args: &[String]) -> Result<()> {
         let scene_p = out.join("scene.glb");
         fs::write(&scene_p, &scene_res.glb)?;
         println!(
-            "Scene GLB -> {} ({}, meshes={}, textures={}, nodes={}, joints={})",
+            "Scene GLB -> {} ({}, meshes={}, textures={}, nodes={}, joints={}, animations={})",
             scene_p.display(),
             human_size(scene_res.glb.len() as u64),
             scene_res.mesh_count,
             scene_res.texture_count,
             scene_res.node_count,
-            scene_res.joint_count
+            scene_res.joint_count,
+            scene_res.animation_count
         );
     }
 
@@ -1446,9 +1483,11 @@ mod tests {
     fn phase2b_arg_validation_and_sanitization() {
         assert_eq!(sanitize_asset_filename("a/b:c*?", "fb"), "a_b_c__");
         assert_eq!(sanitize_asset_filename("...", "fallback"), "fallback");
-        assert!(parse_class_filter_csv("Texture2D,Mesh,Sprite")
-            .unwrap()
-            .contains(&28));
+        assert!(
+            parse_class_filter_csv("Texture2D,Mesh,Sprite,AnimationClip")
+                .unwrap()
+                .contains(&74)
+        );
         assert!(parse_class_filter_csv("NotAClass").is_err());
         assert!(run(&["export".to_string()]).is_err());
         assert!(run(&["scan-blks".to_string()]).is_err());

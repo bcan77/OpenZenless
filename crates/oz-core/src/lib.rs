@@ -1,5 +1,6 @@
-//! Pure-Rust zero-runtime-dependency core for OpenZenless Phase 2b.
+//! Pure-Rust zero-runtime-dependency core for OpenZenless Phase 2c.
 
+pub mod anim;
 pub mod audio_map;
 pub mod containers;
 pub mod hash;

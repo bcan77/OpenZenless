@@ -1,0 +1,10 @@
+[package]
+name = "oz-acl"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Statically linked HoYo-patched ACL v2 / ZZZ animation decompression bridge for OpenZenless"
+
+[build-dependencies]
+cc = "1"

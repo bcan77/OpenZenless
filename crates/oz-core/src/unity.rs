@@ -289,6 +289,38 @@ impl<'a> BinReader<'a> {
         Ok(self.read_bytes(len as usize)?.to_vec())
     }
 
+    pub fn read_i16_array(&mut self) -> Result<Vec<i16>> {
+        let len = self.read_i32()?;
+        if len <= 0 {
+            return Ok(Vec::new());
+        }
+        let n = len as usize;
+        if n.saturating_mul(2) > self.remaining() {
+            return Err(OzError::InvalidFormat("i16 array exceeds slice".into()));
+        }
+        let mut out = Vec::with_capacity(n);
+        for _ in 0..n {
+            out.push(self.read_i16()?);
+        }
+        Ok(out)
+    }
+
+    pub fn read_i32_array(&mut self) -> Result<Vec<i32>> {
+        let len = self.read_i32()?;
+        if len <= 0 {
+            return Ok(Vec::new());
+        }
+        let n = len as usize;
+        if n.saturating_mul(4) > self.remaining() {
+            return Err(OzError::InvalidFormat("i32 array exceeds slice".into()));
+        }
+        let mut out = Vec::with_capacity(n);
+        for _ in 0..n {
+            out.push(self.read_i32()?);
+        }
+        Ok(out)
+    }
+
     pub fn read_u32_array(&mut self) -> Result<Vec<u32>> {
         let len = self.read_i32()?;
         if len <= 0 {

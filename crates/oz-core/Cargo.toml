@@ -11,6 +11,7 @@ aes = "0.8"
 flate2 = "1"
 half = "2"
 oozextract = "0.5"
+oz-acl = { path = "../oz-acl" }
 png = "0.18"
 rayon = "1"
 serde = { version = "1", features = ["derive"] }

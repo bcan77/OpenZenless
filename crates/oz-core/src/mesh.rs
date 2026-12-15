@@ -6,6 +6,7 @@ use std::fmt::Write as _;
 use half::f16;
 use serde_json::{json, Value};
 
+use crate::anim::{build_workspace_tos, unity_crc32, UnityAnimationClip};
 use crate::texture::{decode_texture_rgba, encode_png_rgba, UnityTexture2D};
 use crate::unity::{
     read_named_object_header, BinReader, PPtr, SerializedFile, StreamingInfo, UnityGameObject,
@@ -83,6 +84,7 @@ pub struct GlbSceneResult {
     pub texture_count: usize,
     pub node_count: usize,
     pub joint_count: usize,
+    pub animation_count: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -1307,6 +1309,19 @@ fn unity_mat4_to_gltf(m: [f32; 16]) -> [f32; 16] {
 }
 
 #[derive(Default)]
+struct NodePathIndex {
+    exact: HashMap<u32, usize>,
+    fallback: HashMap<u32, usize>,
+    leaf: HashMap<u32, Option<usize>>,
+}
+
+#[derive(Clone, Default)]
+struct MorphTargetLookup {
+    count: usize,
+    by_crc: HashMap<u32, usize>,
+}
+
+#[derive(Default)]
 struct GlbBuilder {
     bin: Vec<u8>,
     buffer_views: Vec<Value>,
@@ -1315,8 +1330,10 @@ struct GlbBuilder {
     textures: Vec<Value>,
     materials: Vec<Value>,
     meshes: Vec<Value>,
+    mesh_morphs: Vec<MorphTargetLookup>,
     nodes: Vec<Value>,
     skins: Vec<Value>,
+    animations: Vec<Value>,
 }
 
 impl GlbBuilder {
@@ -1359,6 +1376,28 @@ impl GlbBuilder {
         if let Some((mn, mx)) = min_max {
             obj["min"] = json!([mn[0], mn[1], mn[2]]);
             obj["max"] = json!([mx[0], mx[1], mx[2]]);
+        }
+        self.accessors.push(obj);
+        idx
+    }
+
+    fn push_scalar_accessor(
+        &mut self,
+        bytes: &[u8],
+        count: usize,
+        min_max: Option<(f32, f32)>,
+    ) -> usize {
+        let (bv_idx, _, _) = self.push_bytes(bytes, None);
+        let idx = self.accessors.len();
+        let mut obj = json!({
+            "bufferView": bv_idx,
+            "componentType": 5126,
+            "count": count,
+            "type": "SCALAR",
+        });
+        if let Some((mn, mx)) = min_max {
+            obj["min"] = json!([mn]);
+            obj["max"] = json!([mx]);
         }
         self.accessors.push(obj);
         idx
@@ -1478,6 +1517,7 @@ impl GlbBuilder {
         };
 
         let mut morph_targets = Vec::new();
+        let mut morph_crcs = HashMap::new();
         for bs in mesh.blend_shapes.iter().take(64) {
             if bs.position_deltas.len() == n_v {
                 let mut pb = Vec::with_capacity(n_v * 12);
@@ -1503,6 +1543,10 @@ impl GlbBuilder {
                     }
                     let n_acc = self.push_accessor(&nb, Some(34962), 5126, "VEC3", n_v, None);
                     tgt["NORMAL"] = json!(n_acc);
+                }
+                let tgt_idx = morph_targets.len();
+                if !bs.name.is_empty() {
+                    morph_crcs.entry(unity_crc32(&bs.name)).or_insert(tgt_idx);
                 }
                 morph_targets.push(tgt);
             }
@@ -1581,6 +1625,10 @@ impl GlbBuilder {
         if !morph_targets.is_empty() {
             mesh_obj["weights"] = json!(vec![0.0f32; morph_targets.len()]);
         }
+        self.mesh_morphs.push(MorphTargetLookup {
+            count: morph_targets.len(),
+            by_crc: morph_crcs,
+        });
         self.meshes.push(mesh_obj);
         Ok(Some(m_idx))
     }
@@ -1590,7 +1638,7 @@ impl GlbBuilder {
             self.bin.push(0);
         }
         let mut doc = json!({
-            "asset": { "version": "2.0", "generator": "OpenZenless-rs Phase 2b" },
+            "asset": { "version": "2.0", "generator": "OpenZenless-rs Phase 2c" },
             "scene": 0,
             "scenes": [{ "nodes": root_nodes }],
             "nodes": self.nodes,
@@ -1610,6 +1658,9 @@ impl GlbBuilder {
         }
         if !self.skins.is_empty() {
             doc["skins"] = json!(self.skins);
+        }
+        if !self.animations.is_empty() {
+            doc["animations"] = json!(self.animations);
         }
         let mut json_bytes = serde_json::to_vec(&doc)?;
         while json_bytes.len() % 4 != 0 {
@@ -1746,17 +1797,22 @@ pub fn export_scene_glb(ws: &UnityWorkspace, root_filter: &str) -> Result<GlbSce
 
     let mut b = GlbBuilder::default();
     let mut tr_to_node: HashMap<(usize, i64), usize> = HashMap::new();
+    let mut path_index = NodePathIndex::default();
     let mut visited: HashSet<(usize, i64)> = HashSet::new();
 
     #[allow(clippy::too_many_arguments)]
     fn build_nodes(
         ci: usize,
         tr_pid: i64,
+        rel_prefix: Option<&str>,
+        full_prefix: &str,
+        is_root: bool,
         ws: &UnityWorkspace,
         tr_map: &HashMap<(usize, i64), UnityTransform>,
         go_map: &HashMap<(usize, i64), UnityGameObject>,
         b: &mut GlbBuilder,
         tr_to_node: &mut HashMap<(usize, i64), usize>,
+        path_index: &mut NodePathIndex,
         visited: &mut HashSet<(usize, i64)>,
     ) -> Option<usize> {
         if !visited.insert((ci, tr_pid)) {
@@ -1769,8 +1825,52 @@ pub fn export_scene_glb(ws: &UnityWorkspace, root_filter: &str) -> Result<GlbSce
             .map(|g| g.name.clone())
             .unwrap_or_else(|| format!("Node_{tr_pid}"));
 
+        let full_path = if full_prefix.is_empty() {
+            name.clone()
+        } else {
+            format!("{full_prefix}/{name}")
+        };
+        let rel_path = if is_root {
+            String::new()
+        } else if let Some(pref) = rel_prefix {
+            if pref.is_empty() {
+                name.clone()
+            } else {
+                format!("{pref}/{name}")
+            }
+        } else {
+            full_path.clone()
+        };
+
         let node_idx = b.nodes.len();
         tr_to_node.insert((ci, tr_pid), node_idx);
+        if !rel_path.is_empty() {
+            path_index
+                .exact
+                .entry(unity_crc32(&rel_path))
+                .or_insert(node_idx);
+            let mut rest = rel_path.as_str();
+            while let Some((_, tail)) = rest.split_once('/') {
+                path_index
+                    .fallback
+                    .entry(unity_crc32(tail))
+                    .or_insert(node_idx);
+                rest = tail;
+            }
+        }
+        if !full_path.is_empty() {
+            path_index
+                .fallback
+                .entry(unity_crc32(&full_path))
+                .or_insert(node_idx);
+        }
+        if !name.is_empty() {
+            path_index
+                .leaf
+                .entry(unity_crc32(&name))
+                .and_modify(|slot| *slot = None)
+                .or_insert(Some(node_idx));
+        }
         let t = [
             -tr.local_position[0],
             tr.local_position[1],
@@ -1790,17 +1890,22 @@ pub fn export_scene_glb(ws: &UnityWorkspace, root_filter: &str) -> Result<GlbSce
             "scale": s,
         }));
 
+        let next_rel = if is_root { "" } else { rel_path.as_str() };
         let mut child_indices = Vec::new();
         for &ch_pptr in &tr.children {
             if let Some((c_ci, c_obj)) = ws.resolve_pptr(ci, ch_pptr) {
                 if let Some(ch_node) = build_nodes(
                     c_ci,
                     c_obj.path_id,
+                    Some(next_rel),
+                    &full_path,
+                    false,
                     ws,
                     tr_map,
                     go_map,
                     b,
                     tr_to_node,
+                    path_index,
                     visited,
                 ) {
                     child_indices.push(ch_node);
@@ -1818,11 +1923,15 @@ pub fn export_scene_glb(ws: &UnityWorkspace, root_filter: &str) -> Result<GlbSce
         if let Some(n) = build_nodes(
             ci,
             pid,
+            None,
+            "",
+            true,
             ws,
             &tr_map,
             &go_map,
             &mut b,
             &mut tr_to_node,
+            &mut path_index,
             &mut visited,
         ) {
             root_nodes.push(n);
@@ -1878,6 +1987,7 @@ pub fn export_scene_glb(ws: &UnityWorkspace, root_filter: &str) -> Result<GlbSce
     let mut mesh_exported = 0usize;
     let mut joint_total = 0usize;
     let mut mesh_cache: HashMap<(usize, i64, Vec<usize>), Option<usize>> = HashMap::new();
+    let mut node_morphs: HashMap<usize, MorphTargetLookup> = HashMap::new();
 
     for (&(tr_ci, tr_pid), &node_idx) in &tr_to_node {
         let Some(tr) = tr_map.get(&(tr_ci, tr_pid)) else {
@@ -1927,6 +2037,9 @@ pub fn export_scene_glb(ws: &UnityWorkspace, root_filter: &str) -> Result<GlbSce
 
             if let Some(m_idx) = glb_mesh_idx {
                 b.nodes[node_idx]["mesh"] = json!(m_idx);
+                if let Some(mm) = b.mesh_morphs.get(m_idx).filter(|m| m.count > 0) {
+                    node_morphs.insert(node_idx, mm.clone());
+                }
                 let mut skin_joints = Vec::new();
                 for &bone_pptr in &smr.bones {
                     if let Some((b_ci, b_obj)) = ws.resolve_pptr(*smr_ci, bone_pptr) {
@@ -1986,6 +2099,9 @@ pub fn export_scene_glb(ws: &UnityWorkspace, root_filter: &str) -> Result<GlbSce
             };
             if let Some(m_idx) = glb_mesh_idx {
                 b.nodes[node_idx]["mesh"] = json!(m_idx);
+                if let Some(mm) = b.mesh_morphs.get(m_idx).filter(|m| m.count > 0) {
+                    node_morphs.insert(node_idx, mm.clone());
+                }
             }
         }
     }
@@ -1996,6 +2112,43 @@ pub fn export_scene_glb(ws: &UnityWorkspace, root_filter: &str) -> Result<GlbSce
         ));
     }
 
+    // Attach AnimationClip objects (class_id == 74) onto glTF 2.0 `animations[]`
+    let has_anim_objs = ws
+        .files
+        .iter()
+        .any(|cab| cab.sf.objects.iter().any(|o| o.class_id == 74));
+    if has_anim_objs {
+        let tos = build_workspace_tos(ws, false);
+        let mut parsed_clips = Vec::new();
+        for cab in &ws.files {
+            for obj in &cab.sf.objects {
+                if obj.class_id == 74 {
+                    if let Ok(clip) =
+                        UnityAnimationClip::parse(&cab.sf, &cab.raw, obj, Some(ws), &tos)
+                    {
+                        if clip.has_curves() {
+                            parsed_clips.push(clip);
+                        }
+                    }
+                }
+            }
+        }
+        if !filter_lc.is_empty() {
+            let matching: Vec<_> = parsed_clips
+                .iter()
+                .filter(|c| c.name.to_ascii_lowercase().contains(&filter_lc))
+                .cloned()
+                .collect();
+            if !matching.is_empty() {
+                parsed_clips = matching;
+            }
+        }
+        for clip in &parsed_clips {
+            append_clip_to_glb(&mut b, clip, &path_index, &root_nodes, &node_morphs);
+        }
+    }
+
+    let animation_count = b.animations.len();
     let node_count = b.nodes.len();
     let glb = b.finish(root_nodes)?;
     Ok(GlbSceneResult {
@@ -2004,7 +2157,414 @@ pub fn export_scene_glb(ws: &UnityWorkspace, root_filter: &str) -> Result<GlbSce
         texture_count: tex_exported,
         node_count,
         joint_count: joint_total,
+        animation_count,
     })
+}
+
+fn resolve_anim_node(idx: &NodePathIndex, root_nodes: &[usize], path_hash: u32) -> Option<usize> {
+    if path_hash == 0 {
+        return (root_nodes.len() == 1).then_some(root_nodes[0]);
+    }
+    idx.exact
+        .get(&path_hash)
+        .copied()
+        .or_else(|| idx.fallback.get(&path_hash).copied())
+        .or_else(|| idx.leaf.get(&path_hash).and_then(|v| *v))
+}
+
+#[inline]
+fn unity_euler_deg_to_gltf_quat([dx, dy, dz]: [f32; 3]) -> [f32; 4] {
+    let half_d = std::f32::consts::PI / 360.0;
+    let rx = (if dx.is_finite() { dx } else { 0.0 }) * half_d;
+    let ry = (if dy.is_finite() { dy } else { 0.0 }) * half_d;
+    let rz = (if dz.is_finite() { dz } else { 0.0 }) * half_d;
+    let (sx, cx) = rx.sin_cos();
+    let (sy, cy) = ry.sin_cos();
+    let (sz, cz) = rz.sin_cos();
+    let q = [
+        cy * sx * cz + sy * cx * sz,
+        -(sy * cx * cz - cy * sx * sz),
+        -(cy * cx * sz - sy * sx * cz),
+        cy * cx * cz + sy * sx * sz,
+    ];
+    let len = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]).sqrt();
+    if len > 1e-12 {
+        [q[0] / len, q[1] / len, q[2] / len, q[3] / len]
+    } else {
+        [0.0, 0.0, 0.0, 1.0]
+    }
+}
+
+fn push_time_accessor(
+    b: &mut GlbBuilder,
+    cache: &mut HashMap<Vec<u32>, usize>,
+    times: &[f32],
+) -> usize {
+    let key: Vec<u32> = times.iter().map(|t| t.to_bits()).collect();
+    if let Some(&acc) = cache.get(&key) {
+        return acc;
+    }
+    let mut bytes = Vec::with_capacity(times.len() * 4);
+    for &t in times {
+        bytes.extend_from_slice(&t.to_le_bytes());
+    }
+    let mn = times.first().copied().unwrap_or(0.0);
+    let mx = times.last().copied().unwrap_or(mn).max(mn);
+    let acc = b.push_scalar_accessor(&bytes, times.len(), Some((mn, mx)));
+    cache.insert(key, acc);
+    acc
+}
+
+fn sanitize_vec3_samples(
+    times: &[f32],
+    values: &[[f32; 3]],
+    flip_x: bool,
+    fallback: f32,
+) -> (Vec<f32>, Vec<[f32; 3]>) {
+    let mut out_t = Vec::with_capacity(times.len());
+    let mut out_v = Vec::with_capacity(values.len());
+    let mut prev_t = -1.0f32;
+    for (&t, &[x, y, z]) in times.iter().zip(values.iter()) {
+        if !t.is_finite() || t < 0.0 || (!out_t.is_empty() && t <= prev_t + 1e-7) {
+            continue;
+        }
+        let vx = if x.is_finite() {
+            if flip_x {
+                -x
+            } else {
+                x
+            }
+        } else {
+            fallback
+        };
+        let vy = if y.is_finite() { y } else { fallback };
+        let vz = if z.is_finite() { z } else { fallback };
+        prev_t = t;
+        out_t.push(t);
+        out_v.push([vx, vy, vz]);
+    }
+    (out_t, out_v)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_vec3_channel(
+    b: &mut GlbBuilder,
+    time_cache: &mut HashMap<Vec<u32>, usize>,
+    samplers: &mut Vec<Value>,
+    channels: &mut Vec<Value>,
+    seen: &mut HashSet<(usize, &'static str)>,
+    node_idx: usize,
+    path: &'static str,
+    times: &[f32],
+    values: &[[f32; 3]],
+) {
+    if times.is_empty() || !seen.insert((node_idx, path)) {
+        return;
+    }
+    let in_acc = push_time_accessor(b, time_cache, times);
+    let mut bytes = Vec::with_capacity(values.len() * 12);
+    for &[x, y, z] in values {
+        bytes.extend_from_slice(&x.to_le_bytes());
+        bytes.extend_from_slice(&y.to_le_bytes());
+        bytes.extend_from_slice(&z.to_le_bytes());
+    }
+    let out_acc = b.push_accessor(&bytes, None, 5126, "VEC3", values.len(), None);
+    let samp_idx = samplers.len();
+    samplers.push(json!({ "input": in_acc, "interpolation": "LINEAR", "output": out_acc }));
+    channels.push(json!({ "sampler": samp_idx, "target": { "node": node_idx, "path": path } }));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_quat_channel(
+    b: &mut GlbBuilder,
+    time_cache: &mut HashMap<Vec<u32>, usize>,
+    samplers: &mut Vec<Value>,
+    channels: &mut Vec<Value>,
+    seen: &mut HashSet<(usize, &'static str)>,
+    node_idx: usize,
+    times: &[f32],
+    quats_gltf: &[[f32; 4]],
+) {
+    if times.is_empty() || !seen.insert((node_idx, "rotation")) {
+        return;
+    }
+    let in_acc = push_time_accessor(b, time_cache, times);
+    let mut bytes = Vec::with_capacity(quats_gltf.len() * 16);
+    for &q in quats_gltf {
+        bytes.extend_from_slice(&q[0].to_le_bytes());
+        bytes.extend_from_slice(&q[1].to_le_bytes());
+        bytes.extend_from_slice(&q[2].to_le_bytes());
+        bytes.extend_from_slice(&q[3].to_le_bytes());
+    }
+    let out_acc = b.push_accessor(&bytes, None, 5126, "VEC4", quats_gltf.len(), None);
+    let samp_idx = samplers.len();
+    samplers.push(json!({ "input": in_acc, "interpolation": "LINEAR", "output": out_acc }));
+    channels
+        .push(json!({ "sampler": samp_idx, "target": { "node": node_idx, "path": "rotation" } }));
+}
+
+fn sample_scalar_linear(times: &[f32], vals: &[f32], t: f32) -> f32 {
+    if times.is_empty() || vals.is_empty() {
+        return 0.0;
+    }
+    if times.len() == 1 || t <= times[0] {
+        return vals[0];
+    }
+    let last = times.len() - 1;
+    if t >= times[last] {
+        return vals[last];
+    }
+    let idx = times
+        .partition_point(|&x| x <= t)
+        .saturating_sub(1)
+        .min(last - 1);
+    let dt = times[idx + 1] - times[idx];
+    let a = if dt > 1e-6 {
+        (t - times[idx]) / dt
+    } else {
+        0.0
+    };
+    vals[idx] * (1.0 - a) + vals[idx + 1] * a
+}
+
+fn append_clip_to_glb(
+    b: &mut GlbBuilder,
+    clip: &UnityAnimationClip,
+    path_index: &NodePathIndex,
+    root_nodes: &[usize],
+    node_morphs: &HashMap<usize, MorphTargetLookup>,
+) {
+    let mut samplers = Vec::new();
+    let mut channels = Vec::new();
+    let mut time_cache: HashMap<Vec<u32>, usize> = HashMap::new();
+    let mut seen: HashSet<(usize, &'static str)> = HashSet::new();
+
+    for c in &clip.position_curves {
+        let Some(node_idx) = resolve_anim_node(path_index, root_nodes, c.path_hash) else {
+            continue;
+        };
+        let (t, v) = sanitize_vec3_samples(&c.times, &c.values, true, 0.0);
+        push_vec3_channel(
+            b,
+            &mut time_cache,
+            &mut samplers,
+            &mut channels,
+            &mut seen,
+            node_idx,
+            "translation",
+            &t,
+            &v,
+        );
+    }
+
+    for c in &clip.rotation_curves {
+        let Some(node_idx) = resolve_anim_node(path_index, root_nodes, c.path_hash) else {
+            continue;
+        };
+        let mut out_t = Vec::with_capacity(c.times.len());
+        let mut out_q = Vec::with_capacity(c.values.len());
+        let mut prev_t = -1.0f32;
+        let mut prev_q = [0.0f32, 0.0, 0.0, 1.0];
+        for (&t, &[x, y, z, w]) in c.times.iter().zip(c.values.iter()) {
+            if !t.is_finite() || t < 0.0 || (!out_t.is_empty() && t <= prev_t + 1e-7) {
+                continue;
+            }
+            let mut q = if x.is_finite() && y.is_finite() && z.is_finite() && w.is_finite() {
+                [x, -y, -z, w]
+            } else {
+                [0.0, 0.0, 0.0, 1.0]
+            };
+            let len = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]).sqrt();
+            if len > 1e-12 {
+                for v in &mut q {
+                    *v /= len;
+                }
+            } else {
+                q = [0.0, 0.0, 0.0, 1.0];
+            }
+            if !out_q.is_empty()
+                && (q[0] * prev_q[0] + q[1] * prev_q[1] + q[2] * prev_q[2] + q[3] * prev_q[3]) < 0.0
+            {
+                for v in &mut q {
+                    *v = -*v;
+                }
+            }
+            prev_t = t;
+            prev_q = q;
+            out_t.push(t);
+            out_q.push(q);
+        }
+        push_quat_channel(
+            b,
+            &mut time_cache,
+            &mut samplers,
+            &mut channels,
+            &mut seen,
+            node_idx,
+            &out_t,
+            &out_q,
+        );
+    }
+
+    for c in &clip.euler_curves {
+        let Some(node_idx) = resolve_anim_node(path_index, root_nodes, c.path_hash) else {
+            continue;
+        };
+        if seen.contains(&(node_idx, "rotation")) {
+            continue;
+        }
+        let mut out_t = Vec::with_capacity(c.times.len());
+        let mut out_q = Vec::with_capacity(c.values.len());
+        let mut prev_t = -1.0f32;
+        let mut prev_q = [0.0f32, 0.0, 0.0, 1.0];
+        for (&t, &deg) in c.times.iter().zip(c.values.iter()) {
+            if !t.is_finite() || t < 0.0 || (!out_t.is_empty() && t <= prev_t + 1e-7) {
+                continue;
+            }
+            let mut q = unity_euler_deg_to_gltf_quat(deg);
+            if !out_q.is_empty()
+                && (q[0] * prev_q[0] + q[1] * prev_q[1] + q[2] * prev_q[2] + q[3] * prev_q[3]) < 0.0
+            {
+                for v in &mut q {
+                    *v = -*v;
+                }
+            }
+            prev_t = t;
+            prev_q = q;
+            out_t.push(t);
+            out_q.push(q);
+        }
+        push_quat_channel(
+            b,
+            &mut time_cache,
+            &mut samplers,
+            &mut channels,
+            &mut seen,
+            node_idx,
+            &out_t,
+            &out_q,
+        );
+    }
+
+    for c in &clip.scale_curves {
+        let Some(node_idx) = resolve_anim_node(path_index, root_nodes, c.path_hash) else {
+            continue;
+        };
+        let (t, v) = sanitize_vec3_samples(&c.times, &c.values, false, 1.0);
+        push_vec3_channel(
+            b,
+            &mut time_cache,
+            &mut samplers,
+            &mut channels,
+            &mut seen,
+            node_idx,
+            "scale",
+            &t,
+            &v,
+        );
+    }
+
+    // Group BlendShape float curves (`custom_type == 20`) by target node
+    let mut bs_by_node: HashMap<usize, Vec<(usize, &crate::anim::FloatCurve)>> = HashMap::new();
+    for fc in &clip.float_curves {
+        if fc.custom_type != 20 || fc.times.is_empty() {
+            continue;
+        }
+        let Some(node_idx) = resolve_anim_node(path_index, root_nodes, fc.path_hash) else {
+            continue;
+        };
+        let Some(morph) = node_morphs.get(&node_idx) else {
+            continue;
+        };
+        if let Some(&tgt_idx) = morph.by_crc.get(&fc.attribute_hash) {
+            bs_by_node.entry(node_idx).or_default().push((tgt_idx, fc));
+        }
+    }
+
+    let mut morph_nodes: Vec<usize> = bs_by_node.keys().copied().collect();
+    morph_nodes.sort_unstable();
+    for node_idx in morph_nodes {
+        if !seen.insert((node_idx, "weights")) {
+            continue;
+        }
+        let Some(morph) = node_morphs.get(&node_idx) else {
+            continue;
+        };
+        let entries = &bs_by_node[&node_idx];
+        let mut all_t: Vec<f32> = Vec::new();
+        for &(_, fc) in entries {
+            for &t in &fc.times {
+                if t.is_finite() && t >= 0.0 {
+                    all_t.push(t);
+                }
+            }
+        }
+        all_t.sort_by(|a, b| a.total_cmp(b));
+        let mut merged_t = Vec::with_capacity(all_t.len());
+        for t in all_t {
+            if merged_t.last().is_none_or(|&prev| t > prev + 1e-6) {
+                merged_t.push(t);
+            }
+        }
+        if merged_t.is_empty() {
+            continue;
+        }
+
+        let norm_entries: Vec<(usize, &[f32], Vec<f32>)> = entries
+            .iter()
+            .map(|&(tgt_idx, fc)| {
+                let max_abs = fc
+                    .values
+                    .iter()
+                    .copied()
+                    .filter(|v| v.is_finite())
+                    .fold(0.0f32, |m, v| m.max(v.abs()));
+                let div = if max_abs > 1.5 { 100.0 } else { 1.0 };
+                let vals = fc
+                    .values
+                    .iter()
+                    .map(|&v| {
+                        if v.is_finite() {
+                            (v / div).clamp(0.0, 1.0)
+                        } else {
+                            0.0
+                        }
+                    })
+                    .collect();
+                (tgt_idx, fc.times.as_slice(), vals)
+            })
+            .collect();
+
+        let in_acc = push_time_accessor(b, &mut time_cache, &merged_t);
+        let mut w_bytes = Vec::with_capacity(merged_t.len() * morph.count * 4);
+        let mut row = vec![0.0f32; morph.count];
+        for &t in &merged_t {
+            row.fill(0.0);
+            for (tgt_idx, fc_t, fc_v) in &norm_entries {
+                if *tgt_idx < morph.count {
+                    row[*tgt_idx] = sample_scalar_linear(fc_t, fc_v, t);
+                }
+            }
+            for &w in &row {
+                w_bytes.extend_from_slice(&w.to_le_bytes());
+            }
+        }
+        let out_acc = b.push_scalar_accessor(&w_bytes, merged_t.len() * morph.count, None);
+        let samp_idx = samplers.len();
+        samplers.push(json!({ "input": in_acc, "interpolation": "LINEAR", "output": out_acc }));
+        channels.push(json!({
+            "sampler": samp_idx,
+            "target": { "node": node_idx, "path": "weights" },
+        }));
+    }
+
+    if !channels.is_empty() {
+        b.animations.push(json!({
+            "name": clip.name,
+            "samplers": samplers,
+            "channels": channels,
+        }));
+    }
 }
 
 #[cfg(test)]
@@ -2070,5 +2630,74 @@ mod tests {
             doc["meshes"][0]["primitives"][0]["targets"][0]["POSITION"],
             3
         );
+    }
+
+    #[test]
+    fn glb_builder_embeds_gltf_animations_with_scalar_min_max() {
+        let mut b = GlbBuilder::default();
+        b.nodes.push(json!({ "name": "Root" }));
+        b.nodes.push(json!({ "name": "BoneA", "mesh": 0 }));
+        b.meshes.push(json!({
+            "name": "Face",
+            "primitives": [{ "attributes": {}, "mode": 4 }],
+            "weights": [0.0, 0.0],
+        }));
+
+        let bone_hash = unity_crc32("BoneA");
+        let smile_hash = unity_crc32("Smile");
+        let mut path_idx = NodePathIndex::default();
+        path_idx.exact.insert(bone_hash, 1);
+
+        let mut morphs = HashMap::new();
+        let mut by_crc = HashMap::new();
+        by_crc.insert(smile_hash, 0);
+        morphs.insert(1, MorphTargetLookup { count: 2, by_crc });
+
+        let clip = UnityAnimationClip {
+            name: "Idle".into(),
+            sample_rate: 30.0,
+            start_time: 0.0,
+            stop_time: 0.5,
+            loop_time: true,
+            duration: 0.5,
+            position_curves: vec![crate::anim::Vec3Curve {
+                path_hash: bone_hash,
+                path: "BoneA".into(),
+                times: vec![0.0, 0.5],
+                values: vec![[1.0, 2.0, 3.0], [2.0, 2.0, 3.0]],
+            }],
+            rotation_curves: vec![crate::anim::QuatCurve {
+                path_hash: bone_hash,
+                path: "BoneA".into(),
+                times: vec![0.0, 0.5],
+                values: vec![[0.0, 0.0, 0.0, 1.0], [0.0, 1.0, 0.0, 0.0]],
+            }],
+            float_curves: vec![crate::anim::FloatCurve {
+                path_hash: bone_hash,
+                path: "BoneA".into(),
+                attribute_hash: smile_hash,
+                attribute: "blendShape.Smile".into(),
+                class_id: 137,
+                custom_type: 20,
+                times: vec![0.0, 0.5],
+                values: vec![0.0, 100.0],
+            }],
+            ..Default::default()
+        };
+
+        append_clip_to_glb(&mut b, &clip, &path_idx, &[0], &morphs);
+        let glb = b.finish(vec![0]).unwrap();
+        let json_len = u32::from_le_bytes(glb[12..16].try_into().unwrap()) as usize;
+        let doc: Value = serde_json::from_slice(&glb[20..20 + json_len]).unwrap();
+        assert_eq!(doc["animations"].as_array().unwrap().len(), 1);
+        let anim = &doc["animations"][0];
+        assert_eq!(anim["name"], "Idle");
+        assert_eq!(anim["channels"].as_array().unwrap().len(), 3);
+        let input_acc = anim["samplers"][0]["input"].as_u64().unwrap() as usize;
+        assert_eq!(doc["accessors"][input_acc]["min"], json!([0.0]));
+        assert_eq!(doc["accessors"][input_acc]["max"], json!([0.5]));
+        assert_eq!(doc["accessors"][input_acc]["count"], 2);
+        let weight_out_acc = anim["samplers"][2]["output"].as_u64().unwrap() as usize;
+        assert_eq!(doc["accessors"][weight_out_acc]["count"], 4);
     }
 }
